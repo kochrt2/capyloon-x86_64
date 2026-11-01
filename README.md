@@ -1,5 +1,8 @@
 # Capyloon x86_64 — 火狐 Gecko 内核操作系统 · PC 桌面移植版
 
+> 声明 / Disclaimer：本项目为 Capyloon OS（https://capyloon.org）的非官方 x86_64 PC 移植版，与原项目及其团队无任何隶属关系，Capyloon 名称与商标归原项目所有者。
+
+
 将 [Capyloon](https://capyloon.org)（基于 Gecko / B2GOS 的 Web 操作系统，Firefox 的同源内核）完整移植到 **x86_64 PC**（AMD / Intel 均支持）：
 
 - ✅ 可启动 **Live ISO**（U 盘启动，BIOS 与 UEFI 双 GRUB 引导）
