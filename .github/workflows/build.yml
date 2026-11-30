@@ -1,29 +1,19 @@
-name: Build Capyloon x86_64 ISO
+name: Build Capyloon Linux components
 
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
-    inputs:
-      source_run_id_b2g:
-        description: "复用历史 run 的 Gecko 产物（run id）。留空=从源码构建"
-        required: false
-        default: ""
-      source_run_id_daemons:
-        description: "复用历史 run 的守护进程产物（run id）。留空=从源码构建"
-        required: false
-        default: ""
+
+permissions:
+  contents: read
 
 jobs:
   build-gecko:
-    name: "1/5 Gecko(b2g) x86_64 源码编译"
-    if: ${{ inputs.source_run_id_b2g == '' || inputs.source_run_id_b2g == null }}
+    name: Gecko x86_64 Linux
     runs-on: ubuntu-22.04
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
-
-      - name: 释放磁盘空间
+      - name: Free disk space on the ephemeral runner
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
             /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift \
@@ -31,152 +21,43 @@ jobs:
           sudo docker image prune -af || true
           sudo apt-get clean
           df -h /
-
-      - name: 从源码构建 Gecko(b2g)
+      - name: Build Gecko
         run: bash scripts/build-gecko.sh
-
-      - name: 上传 b2g 产物
-        uses: actions/upload-artifact@v4
+      - name: Record source revision and checksums
+        run: |
+          git -C gecko rev-parse HEAD > output/gecko-source-revision.txt
+          sha256sum output/*.tar.bz2 > output/gecko-sha256.txt
+      - uses: actions/upload-artifact@v4
         with:
-          name: b2g-tarball
-          path: output/*.tar.bz2
-          retention-days: 3
-          if-no-files-found: error
-
-  build-daemons:
-    name: "2/5 api-daemon / b2ghald / ipfsd 编译"
-    if: ${{ inputs.source_run_id_daemons == '' || inputs.source_run_id_daemons == null }}
-    # 22.04 on purpose: binaries must link against glibc <= 2.35 so they run
-    # on the Debian 12 (glibc 2.36) live system. ubuntu-latest links 2.39.
-    runs-on: ubuntu-22.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 构建 Rust 守护进程
-        run: bash scripts/build-daemons.sh
-
-      - name: 上传守护进程产物
-        uses: actions/upload-artifact@v4
-        with:
-          name: daemons
-          path: output/*.tar.xz
-          retention-days: 3
-          if-no-files-found: error
-
-  build-deb:
-    name: "3/5 打包 Capyloon deb"
-    needs: [build-gecko, build-daemons]
-    if: ${{ !cancelled() &&
-            (needs.build-gecko.result == 'success' || needs.build-gecko.result == 'skipped') &&
-            (needs.build-daemons.result == 'success' || needs.build-daemons.result == 'skipped') }}
-    runs-on: ubuntu-22.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 下载本 run 的 b2g 产物
-        if: ${{ inputs.source_run_id_b2g == '' || inputs.source_run_id_b2g == null }}
-        uses: actions/download-artifact@v4
-        with:
-          name: b2g-tarball
-          path: work/artifacts
-      - name: 下载本 run 的守护进程产物
-        if: ${{ inputs.source_run_id_daemons == '' || inputs.source_run_id_daemons == null }}
-        uses: actions/download-artifact@v4
-        with:
-          name: daemons
-          path: work/artifacts
-
-      - name: 下载历史 run 的 b2g 产物
-        if: ${{ inputs.source_run_id_b2g != '' && inputs.source_run_id_b2g != null }}
-        uses: actions/download-artifact@v4
-        with:
-          name: b2g-tarball
-          path: work/artifacts
-          run-id: ${{ inputs.source_run_id_b2g }}
-          github-token: ${{ secrets.CLOUD_TOKEN }}
-      - name: 下载历史 run 的守护进程产物
-        if: ${{ inputs.source_run_id_daemons != '' && inputs.source_run_id_daemons != null }}
-        uses: actions/download-artifact@v4
-        with:
-          name: daemons
-          path: work/artifacts
-          run-id: ${{ inputs.source_run_id_daemons }}
-          github-token: ${{ secrets.CLOUD_TOKEN }}
-
-      - name: 打包 deb
-        run: bash scripts/build-deb.sh
-
-      - name: 上传 deb 产物
-        uses: actions/upload-artifact@v4
-        with:
-          name: debs
-          path: output/*.deb
-          retention-days: 3
-          if-no-files-found: error
-
-  build-iso:
-    name: "4/5 构建 Live ISO"
-    needs: [build-deb]
-    if: ${{ !cancelled() && needs.build-deb.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 150
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 下载 deb 产物
-        uses: actions/download-artifact@v4
-        with:
-          name: debs
-          path: output
-
-      - name: 构建 ISO
-        run: bash scripts/build-iso.sh
-
-      - name: 上传 ISO
-        uses: actions/upload-artifact@v4
-        with:
-          name: iso
+          name: capyloon-gecko-linux-x86_64
           path: |
-            iso/livebuild/*.iso
-            iso/livebuild/*.sha256
+            output/*.tar.bz2
+            output/gecko-source-revision.txt
+            output/gecko-sha256.txt
           retention-days: 7
           if-no-files-found: error
 
-  release:
-    name: "5/5 发布 Release"
-    needs: [build-iso]
-    if: ${{ !cancelled() && needs.build-iso.result == 'success' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+  build-daemons:
+    name: Services x86_64 Linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: iso
-          path: .
-
-      - name: 创建 Release 并上传 ISO
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build services
+        run: bash scripts/build-daemons.sh
+      - name: Record source revisions and checksums
         run: |
-          TAG="v0.1.$(date +%Y%m%d)-r${GITHUB_RUN_NUMBER}"
-          ISO=$(ls *.iso | head -1)
-          sha256sum "$ISO" > "$ISO.sha256"
-          gh release create "$TAG" "$ISO" "$ISO.sha256" \
-            --title "Capyloon x86_64 $TAG" \
-            --notes "Capyloon OS x86_64 移植版自动构建。
-
-          **使用方法**
-          1. 用 Rufus/Etcher/balenaEtcher 将 ISO 写入 U 盘 (4GB+)
-          2. 电脑从 U 盘启动 (BIOS 与 UEFI 均支持)
-          3. GRUB 菜单选第一项进入系统; 选『安装到硬盘』可安装系统
-
-          **默认账号**: capyloon / capyloon (sudo 免密)
-          **TTY 调试**: Ctrl+Alt+F2" || {
-            echo "release create failed, trying to update existing tag"
-            gh release upload "$TAG" "$ISO" "$ISO.sha256" --clobber || true
-          }
+          for repo in api-daemon b2ghald iroh; do
+            printf '%s ' "$repo" >> output/daemon-source-revisions.txt
+            git -C "$repo" rev-parse HEAD >> output/daemon-source-revisions.txt
+          done
+          sha256sum output/*.tar.xz > output/daemon-sha256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: capyloon-daemons-linux-x86_64
+          path: |
+            output/*.tar.xz
+            output/daemon-source-revisions.txt
+            output/daemon-sha256.txt
+          retention-days: 7
+          if-no-files-found: error
