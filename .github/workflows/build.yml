@@ -125,6 +125,7 @@ jobs:
   smoke-test:
     name: Smoke test desktop (3x Xvfb)
     needs: [package-deb]
+    if: ${{ !cancelled() && needs.package-deb.result == 'success' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 25
     steps:
