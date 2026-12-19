@@ -329,7 +329,8 @@ SMOKE_APP_URL=$(python3 -c '
 import json, sys, urllib.parse
 apps = json.load(open(sys.argv[1]))
 match = [a for a in apps if a.get("name") == "smoketest"]
-assert match, f"smoketest not found in {[a.get(\"name\") for a in apps]}"
+names = [a.get("name") for a in apps]
+assert match, f"smoketest not found in {names}"
 manifest_url = match[0]["manifest_url"]
 u = urllib.parse.urlparse(manifest_url)
 print(f"{u.scheme}://{u.netloc}/index.html")
@@ -353,7 +354,7 @@ open_via_ctrl_t() {
 
 open_via_search_bar_click() {
     xdotool windowactivate --sync "$WIN_ID" 2>/dev/null || true
-    xdotool mousemove 240 775 click 1
+    xdotool mousemove 240 790 click 1
     sleep 1.0
     xdotool key --clearmodifiers ctrl+a BackSpace
     xdotool type --clearmodifiers --delay 25 "$SMOKE_APP_URL"
