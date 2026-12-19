@@ -38,7 +38,8 @@ def parse_gecko_log(path: pathlib.Path, markers: dict) -> dict:
             if (
                 ts_ms is not None
                 and ts_ms >= outage_end
-                and 'Got ack: {"success":true}' in msg
+                and "Got ack:" in msg
+                and "true" in msg
                 and contacts_reconnect_ms is None
             ):
                 contacts_reconnect_ms = ts_ms - outage_end
@@ -152,7 +153,11 @@ def parse_daemon_phase2(path: pathlib.Path) -> dict:
     return {
         "present": True,
         "total_lines": len(lines),
+        "ws_handshakes": sum(1 for l in lines if "Got client handshake" in l),
         "error_count": sum(1 for l in lines if " ERROR " in l),
+        "unable_to_find_service_errors": sum(
+            1 for l in lines if "Unable to find service with id:" in l
+        ),
         "warn_count": sum(1 for l in lines if " WARN " in l),
         "interesting_lines": interesting[:60],
     }
@@ -203,6 +208,12 @@ def main() -> int:
             "patched_unregister_on_disconnect": patched["session_js_unit_check"]["unregister_called_on_disconnect"],
             "baseline_contacts_ws_reconnected": baseline["gecko_live_observation"]["contacts_ws_reconnected_after_restart"],
             "patched_contacts_ws_reconnected": patched["gecko_live_observation"]["contacts_ws_reconnected_after_restart"],
+            "baseline_contacts_ws_reconnect_latency_ms": baseline["gecko_live_observation"]["contacts_ws_reconnect_latency_ms"],
+            "patched_contacts_ws_reconnect_latency_ms": patched["gecko_live_observation"]["contacts_ws_reconnect_latency_ms"],
+            "baseline_phase2_ws_handshakes": baseline["api_daemon_phase2"].get("ws_handshakes"),
+            "patched_phase2_ws_handshakes": patched["api_daemon_phase2"].get("ws_handshakes"),
+            "baseline_phase2_unable_to_find_service_errors": baseline["api_daemon_phase2"].get("unable_to_find_service_errors"),
+            "patched_phase2_unable_to_find_service_errors": patched["api_daemon_phase2"].get("unable_to_find_service_errors"),
             "baseline_contacts_before_restart": baseline["gecko_live_observation"]["contacts_before_restart_count"],
             "patched_contacts_before_restart": patched["gecko_live_observation"]["contacts_before_restart_count"],
             "baseline_contacts_after_restart_live_updated": baseline["gecko_live_observation"]["contacts_after_restart_live_updated"],

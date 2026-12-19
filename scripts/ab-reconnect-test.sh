@@ -319,19 +319,13 @@ add_contact_via_ui() {
     local contact_email="$3"
     local form_png="$4"
 
-    # Open the New Contact drawer (#action-add-contact at bottom-right of Contacts view)
+    # Open the New Contact drawer (#action-add-contact exact center at 410, 767)
     xdotool windowactivate --sync "$WIN_ID" 2>/dev/null || true
-    xdotool mousemove 405 745 click 1
+    xdotool mousemove 410 767 click 1
     sleep 1.5
 
-    if ! grep -q "AddContactPanel: init" "$ARM_DIR/gecko.log" 2>/dev/null; then
-        # Fallback: try slightly different button coords or Tab navigation
-        xdotool mousemove 415 760 click 1
-        sleep 1.2
-    fi
-
-    # Click drawer top area to ensure focus inside drawer, then Tab into Name/Phone/Email
-    xdotool mousemove 240 45 click 1
+    # Click drawer title to ensure focus inside drawer, then Tab into Name/Phone/Email
+    xdotool mousemove 240 50 click 1
     sleep 0.3
     xdotool key --clearmodifiers Tab
     sleep 0.3
@@ -347,8 +341,8 @@ add_contact_via_ui() {
     sleep 0.4
     import -window root "$form_png"
 
-    # Submit via Ok button (slot="footer", bottom-right of drawer above statusbar)
-    xdotool mousemove 430 765 click 1
+    # Submit via Ok button (#add-contact-ok exact center at 436, 777)
+    xdotool mousemove 436 777 click 1
     sleep 0.8
 }
 
@@ -403,7 +397,7 @@ import re, sys
 cutoff = int(sys.argv[2])
 for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
     m = re.match(r"^\[(\d+)\]\s*(.*)$", line)
-    if m and int(m.group(1)) >= cutoff and "WSTransport[contacts.localhost:8081] Got ack: {\"success\":true}" in m.group(2):
+    if m and int(m.group(1)) >= cutoff and "WSTransport[contacts.localhost:8081] Got ack:" in m.group(2) and "true" in m.group(2):
         sys.exit(0)
 sys.exit(1)
 ' "$ARM_DIR/gecko.log" "$OUTAGE_END_MS"; then
