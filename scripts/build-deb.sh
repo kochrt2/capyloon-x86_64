@@ -1,67 +1,166 @@
 #!/bin/bash
-# Stage 3: Build the official-format capyloon deb via nutria's jackady builder,
-# using artifacts produced by stage 1 & 2 (served over localhost http).
+# Stage 3: Build the Capyloon desktop .deb via pinned Nutria's jackady builder,
+# using normalized artifacts produced by Stage 1 & 2 (served strictly over
+# loopback 127.0.0.1 and stopped cleanly on exit).
+#
+# Stage 1 milestone omits ISO and plymouth boot-theme packaging by default
+# (set BUILD_PLYMOUTH=1 to opt into plymouth packaging later).
 # Produces:
-#   output/capyloon_<ver>_amd64.deb  (the full Capyloon desktop stack)
-#   output/plymouth-theme-capyloon_<ver>_all.deb (official boot logo theme)
+#   output/capyloon-desktop_<ver>_amd64.deb
+#   output/deb-sha256.txt
+#   output/nutria-source-revision.txt
 set -euo pipefail
 
-ROOT="${GITHUB_WORKSPACE:-$(pwd)}"
+ROOT="${GITHUB_WORKSPACE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+# shellcheck source=../pins.env
+source "$ROOT/pins.env"
+
+ARTIFACTS_IN="${ARTIFACTS_DIR:-$ROOT/work/artifacts}"
+SERVE_DIR="$ROOT/work/artifacts-normalized"
+HTTP_HOST="127.0.0.1"
+HTTP_PORT="${ARTIFACTS_HTTP_PORT:-18080}"
+HTTP_PID=""
+
+cleanup() {
+    local rc=$?
+    if [ -n "$HTTP_PID" ] && kill -0 "$HTTP_PID" 2>/dev/null; then
+        echo "==== stopping loopback artifact HTTP server (pid=$HTTP_PID) ===="
+        kill "$HTTP_PID" 2>/dev/null || true
+        wait "$HTTP_PID" 2>/dev/null || true
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT INT TERM
+
 mkdir -p "$ROOT/output" "$ROOT/work"
-cd "$ROOT/work"
+rm -rf "$SERVE_DIR"
+mkdir -p "$SERVE_DIR"
 
-echo "==== artifacts received ===="
-ls -la artifacts/ 2>/dev/null || { echo "ERROR: no artifacts dir"; exit 1; }
+echo "==== normalize extracted artifact paths from $ARTIFACTS_IN ===="
+[ -d "$ARTIFACTS_IN" ] || { echo "ERROR: artifacts input dir not found: $ARTIFACTS_IN" >&2; exit 1; }
+find "$ARTIFACTS_IN" -maxdepth 3 -type f | sort
 
-# Sanity check all four required files
-for f in \
-    b2g-123.0.en-US.linux-x86_64.tar.bz2 \
-    api-daemon-x86_64-unknown-linux-gnu.tar.xz \
-    b2ghald-x86_64-unknown-linux-gnu.tar.xz \
-    ipfsd-x86_64-unknown-linux-gnu.tar.xz ; do
-    [ -f "artifacts/$f" ] || { echo "ERROR: missing artifact $f"; exit 1; }
+REQUIRED_FILES=(
+    "b2g-123.0.en-US.linux-x86_64.tar.bz2"
+    "api-daemon-${TARGET_TRIPLE}.tar.xz"
+    "b2ghald-${TARGET_TRIPLE}.tar.xz"
+    "ipfsd-${TARGET_TRIPLE}.tar.xz"
+)
+
+for f in "${REQUIRED_FILES[@]}"; do
+    MATCH=$(find "$ARTIFACTS_IN" -type f -name "$f" | head -1 || true)
+    if [ -z "$MATCH" ]; then
+        echo "ERROR: required artifact not found under $ARTIFACTS_IN: $f" >&2
+        exit 1
+    fi
+    ln -sf "$MATCH" "$SERVE_DIR/$f"
 done
 
-echo "==== serve artifacts over local http ===="
-(cd artifacts && setsid python3 -m http.server 8000 >/dev/null 2>&1 &) || true
-sleep 2
-curl -sI http://127.0.0.1:8000/ | head -1
+# Copy any checksum/revision manifests if present and verify archive digests.
+while IFS= read -r manifest; do
+    [ -n "$manifest" ] || continue
+    echo "Verifying checksums from $manifest ..."
+    while read -r expected_hash rel_path; do
+        [ -n "${expected_hash:-}" ] || continue
+        base=$(basename "$rel_path")
+        if [ -f "$SERVE_DIR/$base" ]; then
+            actual_hash=$(sha256sum "$SERVE_DIR/$base" | awk '{print $1}')
+            if [ "$actual_hash" != "$expected_hash" ]; then
+                echo "ERROR: SHA-256 mismatch for $base (expected=$expected_hash actual=$actual_hash)" >&2
+                exit 1
+            fi
+            echo "  OK $base ($actual_hash)"
+        fi
+    done < "$manifest"
+done < <(find "$ARTIFACTS_IN" -type f \( -name "gecko-sha256.txt" -o -name "daemon-sha256.txt" \) | sort)
 
-echo "==== clone nutria ===="
-if [ ! -d nutria ]; then
-    git clone --depth 1 https://github.com/capyloon/nutria.git
-fi
-cd nutria
+echo "==== normalized artifacts ready ===="
+ls -la "$SERVE_DIR"
 
-# nutria builder (jackady) Cargo.lock needs clap 4.5.4 => rustc >= 1.74.
-# Use 1.79: new enough for clap 4.5.x, still < 1.80 so era-old `time` crates
-# in the dependency tree keep compiling.
-rustup toolchain install 1.79.0 --profile minimal 2>&1 | tail -1 || true
-export RUSTUP_TOOLCHAIN=1.79.0
+echo "==== serve normalized artifacts strictly on ${HTTP_HOST}:${HTTP_PORT} ===="
+python3 -m http.server --bind "$HTTP_HOST" --directory "$SERVE_DIR" "$HTTP_PORT" \
+    >"$ROOT/work/artifact-http.log" 2>&1 &
+HTTP_PID=$!
 
-echo "==== apply desktop (x86_64) integration patch ===="
-if [ -f "$ROOT/patches/nutria-start-sh-desktop.patch" ]; then
-    git apply "$ROOT/patches/nutria-start-sh-desktop.patch" \
-        || git apply --3way "$ROOT/patches/nutria-start-sh-desktop.patch" \
-        || { echo "ERROR: could not apply nutria patch"; exit 1; }
-    echo "patch applied"
-fi
+READY=0
+for _ in $(seq 1 30); do
+    if ! kill -0 "$HTTP_PID" 2>/dev/null; then
+        echo "ERROR: loopback HTTP server exited prematurely" >&2
+        cat "$ROOT/work/artifact-http.log" >&2 || true
+        exit 1
+    fi
+    if curl -fsSI "http://${HTTP_HOST}:${HTTP_PORT}/b2g-123.0.en-US.linux-x86_64.tar.bz2" >/dev/null 2>&1; then
+        READY=1
+        break
+    fi
+    sleep 0.5
+done
+[ "$READY" -eq 1 ] || {
+    echo "ERROR: loopback HTTP server did not become ready on ${HTTP_HOST}:${HTTP_PORT}" >&2
+    cat "$ROOT/work/artifact-http.log" >&2 || true
+    exit 1
+}
+echo "Loopback HTTP server ready (pid=$HTTP_PID)"
 
-echo "==== write prebuilts override ===="
-cat > prebuilts-ci.json <<'EOF'
+echo "==== checkout pinned nutria ($NUTRIA_COMMIT) ===="
+cd "$ROOT/work"
+bash "$ROOT/scripts/git-checkout-pinned.sh" "$NUTRIA_REPO" "$ROOT/work/nutria" "$NUTRIA_COMMIT"
+cd "$ROOT/work/nutria"
+
+ACTUAL_NUTRIA=$(git rev-parse HEAD)
+[ "$ACTUAL_NUTRIA" = "$NUTRIA_COMMIT" ] || {
+    echo "ERROR: nutria HEAD mismatch ($ACTUAL_NUTRIA != $NUTRIA_COMMIT)" >&2
+    exit 1
+}
+echo "$ACTUAL_NUTRIA" > "$ROOT/output/nutria-source-revision.txt"
+
+echo "==== install pinned Rust toolchain for nutria ($RUST_NUTRIA) ===="
+rustup toolchain install "$RUST_NUTRIA" --profile minimal 2>&1 | tail -1
+export RUSTUP_TOOLCHAIN="$RUST_NUTRIA"
+rustc --version
+
+echo "==== verify & apply desktop (x86_64) integration patch cleanly ===="
+PATCH_FILE="$ROOT/patches/nutria-start-sh-desktop.patch"
+[ -f "$PATCH_FILE" ] || { echo "ERROR: missing patch $PATCH_FILE" >&2; exit 1; }
+git apply --check "$PATCH_FILE" || {
+    echo "ERROR: desktop patch does not apply cleanly to nutria @ $NUTRIA_COMMIT" >&2
+    exit 1
+}
+git apply "$PATCH_FILE"
+echo "Desktop patch applied cleanly"
+
+echo "==== write loopback prebuilts override ===="
+cat > prebuilts-ci.json <<EOF
 {
-  "x86_64-unknown-linux-gnu": {
-    "b2g": "http://127.0.0.1:8000/b2g-123.0.en-US.linux-x86_64.tar.bz2",
-    "api-daemon": "http://127.0.0.1:8000/api-daemon-x86_64-unknown-linux-gnu.tar.xz",
-    "b2ghald": "http://127.0.0.1:8000/b2ghald-x86_64-unknown-linux-gnu.tar.xz",
-    "ipfsd": "http://127.0.0.1:8000/ipfsd-x86_64-unknown-linux-gnu.tar.xz"
+  "${TARGET_TRIPLE}": {
+    "b2g": "http://${HTTP_HOST}:${HTTP_PORT}/b2g-123.0.en-US.linux-x86_64.tar.bz2",
+    "api-daemon": "http://${HTTP_HOST}:${HTTP_PORT}/api-daemon-${TARGET_TRIPLE}.tar.xz",
+    "b2ghald": "http://${HTTP_HOST}:${HTTP_PORT}/b2ghald-${TARGET_TRIPLE}.tar.xz",
+    "ipfsd": "http://${HTTP_HOST}:${HTTP_PORT}/ipfsd-${TARGET_TRIPLE}.tar.xz"
   }
 }
 EOF
 export NUTRIA_PREBUILTS_JSON="$PWD/prebuilts-ci.json"
 
 echo "==== jackady: update prebuilts ===="
-./jackady update-prebuilts --target x86_64-unknown-linux-gnu
+./jackady update-prebuilts --target "$TARGET_TRIPLE"
+
+# jackady update-prebuilts can exit 0 on download errors; verify every expected unpacked file!
+for expected in \
+    "prebuilts/env" \
+    "prebuilts/b2g/b2g" \
+    "prebuilts/${TARGET_TRIPLE}/api-daemon" \
+    "prebuilts/${TARGET_TRIPLE}/appscmd" \
+    "prebuilts/${TARGET_TRIPLE}/b2ghald" \
+    "prebuilts/${TARGET_TRIPLE}/b2ghalctl" \
+    "prebuilts/${TARGET_TRIPLE}/ipfsd" \
+    "prebuilts/http_root/api/v1/shared/core.js.gz" ; do
+    [ -f "$expected" ] || {
+        echo "ERROR: jackady update-prebuilts did not produce $expected" >&2
+        exit 1
+    }
+done
+echo "Verified all unpacked prebuilt binaries and http_root"
 
 echo "==== jackady: clean ===="
 ./jackady clean
@@ -69,44 +168,22 @@ echo "==== jackady: clean ===="
 echo "==== jackady: build deb (device=desktop) ===="
 ./jackady deb --device desktop
 
-echo "==== collect deb ===="
+echo "==== collect & verify deb ===="
 ls -la builder/output/debian/
-cp -v builder/output/debian/capyloon*.deb "$ROOT/output/" || {
-    echo "ERROR: deb not found"; find builder/output -name "*.deb"; exit 1; }
+DEB_SRC=$(ls -1 builder/output/debian/capyloon-desktop_*.deb 2>/dev/null | head -1 || true)
+if [ -z "$DEB_SRC" ]; then
+    echo "ERROR: capyloon-desktop_*.deb not found" >&2
+    find builder/output -name "*.deb" >&2 || true
+    exit 1
+fi
+DEB_NAME=$(basename "$DEB_SRC")
+cp -v "$DEB_SRC" "$ROOT/output/$DEB_NAME"
 
-echo "==== build official plymouth theme deb ===="
-cd "$ROOT/work"
-if [ ! -d plymouth-theme-capyloon ]; then
-    git clone --depth 1 https://github.com/capyloon/plymouth-theme-capyloon.git
-fi
-cd plymouth-theme-capyloon
-# The repo's DEBIAN/ contains debhelper build leftovers (source/, rules,
-# install, gbp.conf) that plain `dpkg-deb --build` rejects ("Is a directory").
-# Assemble a clean package tree replicating what debhelper would produce.
-PKG="$ROOT/work/plymouth-pkg"
-rm -rf "$PKG"
-mkdir -p "$PKG/DEBIAN" "$PKG/usr/share/plymouth/themes"
-cp -r capyloon "$PKG/usr/share/plymouth/themes/"
-cp DEBIAN/control "$PKG/DEBIAN/control"
-cp DEBIAN/copyright "$PKG/DEBIAN/copyright" 2>/dev/null || true
-cp DEBIAN/changelog "$PKG/DEBIAN/changelog" 2>/dev/null || true
-cp DEBIAN/triggers "$PKG/DEBIAN/triggers"
-cat > "$PKG/DEBIAN/postinst" <<'EOS'
-#!/bin/sh
-set -e
-if [ "$1" = "configure" ]; then
-    update-alternatives --install /usr/share/plymouth/themes/default.plymouth \
-        default.plymouth /usr/share/plymouth/themes/capyloon/capyloon.plymouth 90
-fi
-EOS
-cat > "$PKG/DEBIAN/postrm" <<'EOS'
-#!/bin/sh
-set -e
-if [ "$1" = "remove" ]; then
-    update-alternatives --remove default.plymouth /usr/share/plymouth/themes/capyloon/capyloon.plymouth || true
-fi
-EOS
-chmod 755 "$PKG/DEBIAN/postinst" "$PKG/DEBIAN/postrm"
-dpkg-deb -Zxz --build "$PKG" "$ROOT/output/plymouth-theme-capyloon_1.3_all.deb"
+dpkg-deb --info "$ROOT/output/$DEB_NAME"
+dpkg-deb --contents "$ROOT/output/$DEB_NAME" | head -40
 
+(cd "$ROOT/output" && sha256sum "$DEB_NAME" > deb-sha256.txt)
+cat "$ROOT/output/deb-sha256.txt"
+
+echo "==== Stage 1 complete (ISO and plymouth boot-theme intentionally omitted) ===="
 ls -la "$ROOT/output"

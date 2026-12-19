@@ -1,0 +1,22 @@
+{
+  "name": "smoketest",
+  "description": "Capyloon Desktop CI Smoke Test App",
+  "start_url": "/index.html",
+  "display": "standalone",
+  "theme_color": "#0055ff",
+  "background_color": "#0055ff",
+  "icons": [
+    {
+      "src": "/icons/icon.svg",
+      "type": "image/svg+xml",
+      "sizes": "any"
+    }
+  ],
+  "b2g_features": {
+    "core": false,
+    "developer": {
+      "name": "Capyloon CI"
+    }
+  },
+  "version": "1.0"
+}

@@ -1,20 +1,27 @@
 #!/bin/bash
-# Stage 1: Build Gecko (b2g) for x86_64 Linux from capyloon/gecko-b2g source.
+# Stage 1: Build pinned Gecko (b2g) for x86_64 Linux from capyloon/gecko-b2g source.
 # Produces: output/b2g-123.0.en-US.linux-x86_64.tar.bz2
 set -euo pipefail
 
-ROOT="${GITHUB_WORKSPACE:-$(pwd)}"
+ROOT="${GITHUB_WORKSPACE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+# shellcheck source=../pins.env
+source "$ROOT/pins.env"
+
 mkdir -p "$ROOT/output"
 cd "$ROOT"
 
 echo "==== disk before build ===="
 df -h / || true
 
-echo "==== clone gecko-b2g (capyloon branch, shallow) ===="
-if [ ! -d gecko ]; then
-    git clone --depth 1 --branch capyloon https://github.com/capyloon/gecko-b2g.git gecko
-fi
-cd gecko
+echo "==== checkout pinned gecko-b2g ($GECKO_COMMIT) ===="
+bash "$ROOT/scripts/git-checkout-pinned.sh" "$GECKO_REPO" "$ROOT/gecko" "$GECKO_COMMIT" "$GECKO_BRANCH"
+cd "$ROOT/gecko"
+
+ACTUAL_GECKO=$(git rev-parse HEAD)
+[ "$ACTUAL_GECKO" = "$GECKO_COMMIT" ] || {
+    echo "ERROR: gecko HEAD mismatch ($ACTUAL_GECKO != $GECKO_COMMIT)" >&2
+    exit 1
+}
 
 echo "==== install system build prerequisites ===="
 sudo apt-get update -qq
@@ -27,25 +34,19 @@ sudo apt-get install -y -qq \
     libxfixes-dev libxi-dev libdrm-dev libegl1-mesa-dev libgles2-mesa-dev \
     libwayland-dev libwayland-egl-backend-dev yasm nasm
 
-echo "==== toolchains (manual, bypasses broken b2g bootstrap) ===="
+echo "==== toolchains (pinned, manual — bypasses broken b2g bootstrap) ===="
 # gecko-b2g's 'mach bootstrap' has a bug in its b2g application branch
-# (ensure_android() missing os_arch), so we set up toolchains manually.
-# Gecko 123 era requires: rust ~1.76, cbindgen >= 0.26, clang >= 10, node >= 12.
-# NOTE: rust 1.99 (2026) breaks gecko 123 configure ("Don't know how to
-# translate x86_64-pc-linux-gnu for rustc"), hence the pinned version.
-rustup toolchain install 1.76.0 --profile minimal 2>&1 | tail -1
-export RUSTUP_TOOLCHAIN=1.76.0
+# (ensure_android() missing os_arch), so we set up pinned toolchains manually.
+rustup toolchain install "$RUST_GECKO" --profile minimal 2>&1 | tail -1
+export RUSTUP_TOOLCHAIN="$RUST_GECKO"
 rustc --version
 
-# cbindgen MUST be 0.26.x: gecko 123's cbindgen.toml contains duplicate keys
-# which cbindgen >= 0.28 (newer toml parser) rejects. Build 0.26.0 from its
-# own repo (uses its pinned Cargo.lock; `cargo install cbindgen` from the
-# registry re-resolves deps that now require cargo >= 1.85 / edition 2024).
+# cbindgen MUST be pinned at v0.26.0 (703b53c06f9fe2dbc0193d67626558cfa84a0f62):
+# gecko 123's cbindgen.toml contains duplicate keys which cbindgen >= 0.28 rejects.
 CBINDGEN_ROOT="$HOME/.cbindgen-026"
 if [ ! -x "$CBINDGEN_ROOT/bin/cbindgen" ]; then
-    rm -rf /tmp/cbindgen-src
-    git clone --depth 1 --branch v0.26.0 https://github.com/eqrion/cbindgen.git /tmp/cbindgen-src
-    (cd /tmp/cbindgen-src && cargo +1.76.0 install --path . --root "$CBINDGEN_ROOT" --locked 2>&1 | tail -2)
+    bash "$ROOT/scripts/git-checkout-pinned.sh" "$CBINDGEN_REPO" /tmp/cbindgen-src "$CBINDGEN_COMMIT"
+    (cd /tmp/cbindgen-src && cargo "+${RUST_GECKO}" install --path . --root "$CBINDGEN_ROOT" --locked 2>&1 | tail -2)
 fi
 export PATH="$CBINDGEN_ROOT/bin:$PATH"
 hash -r
