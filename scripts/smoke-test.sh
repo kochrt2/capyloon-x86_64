@@ -249,7 +249,7 @@ DAEMON_READY=0
 for _ in $(seq 1 60); do
     check_alive
     if [ -S /tmp/api-daemon-socket ] && [ -S /tmp/apps_service_uds.sock ] && \
-       curl -fsS --max-time 2 http://127.0.0.1:8081/api/v1/shared/core.js >/dev/null 2>&1 && \
+       curl --compressed -fsS --max-time 2 http://127.0.0.1:8081/api/v1/shared/core.js >/dev/null 2>&1 && \
        /opt/capyloon/api-daemon/appscmd --socket /tmp/apps_service_uds.sock --json list \
            > "$RUN_DIR/appscmd-initial.json" 2>/dev/null && \
        [ -s "$RUN_DIR/appscmd-initial.json" ]; then
@@ -261,7 +261,7 @@ done
 [ "$DAEMON_READY" -eq 1 ] || { echo "ERROR: api-daemon did not become ready within 30s" >&2; exit 1; }
 
 echo "[run-${RUN_IDX}] Verifying api-daemon HTTP, vhost, and appscmd UDS..."
-curl -fsS --max-time 5 --resolve homescreen.localhost:8081:127.0.0.1 \
+curl --compressed -fsS --max-time 5 --resolve homescreen.localhost:8081:127.0.0.1 \
     http://homescreen.localhost:8081/index.html >/dev/null
 python3 -c '
 import json, sys
@@ -289,7 +289,7 @@ print(f"{u.scheme}://{u.netloc}/index.html")
 SMOKE_HOST=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.urlparse(sys.argv[1]).hostname)' "$SMOKE_APP_URL")
 echo "[run-${RUN_IDX}] Resolved smoke test app URL: ${SMOKE_APP_URL}"
 
-curl -fsS --max-time 5 --resolve "${SMOKE_HOST}:8081:127.0.0.1" "$SMOKE_APP_URL" \
+curl --compressed -fsS --max-time 5 --resolve "${SMOKE_HOST}:8081:127.0.0.1" "$SMOKE_APP_URL" \
     | grep -q "SMOKE READY" || { echo "ERROR: smoke-app HTTP verification failed" >&2; exit 1; }
 
 echo "[run-${RUN_IDX}] Launching b2g (${WIN_W}x${WIN_H}, fresh disposable profile)..."
