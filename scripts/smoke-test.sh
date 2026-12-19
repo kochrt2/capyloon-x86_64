@@ -249,10 +249,7 @@ DAEMON_READY=0
 for _ in $(seq 1 60); do
     check_alive
     if [ -S /tmp/api-daemon-socket ] && [ -S /tmp/apps_service_uds.sock ] && \
-       curl --compressed -fsS --max-time 2 http://127.0.0.1:8081/api/v1/shared/core.js >/dev/null 2>&1 && \
-       /opt/capyloon/api-daemon/appscmd --socket /tmp/apps_service_uds.sock --json list \
-           > "$RUN_DIR/appscmd-initial.json" 2>/dev/null && \
-       [ -s "$RUN_DIR/appscmd-initial.json" ]; then
+       curl --compressed -fsS --max-time 2 http://127.0.0.1:8081/api/v1/shared/core.js >/dev/null 2>&1; then
         DAEMON_READY=1
         break
     fi
@@ -260,37 +257,9 @@ for _ in $(seq 1 60); do
 done
 [ "$DAEMON_READY" -eq 1 ] || { echo "ERROR: api-daemon did not become ready within 30s" >&2; exit 1; }
 
-echo "[run-${RUN_IDX}] Verifying api-daemon HTTP, vhost, and appscmd UDS..."
+echo "[run-${RUN_IDX}] Verifying api-daemon HTTP and vhost responses..."
 curl --compressed -fsS --max-time 5 --resolve homescreen.localhost:8081:127.0.0.1 \
     http://homescreen.localhost:8081/index.html >/dev/null
-python3 -c '
-import json, sys
-apps = json.load(open(sys.argv[1]))
-names = {a["name"] for a in apps}
-assert {"system", "homescreen"} <= names, f"Missing core apps: {names}"
-print(f"appscmd initial list OK ({len(apps)} apps)")
-' "$RUN_DIR/appscmd-initial.json"
-
-echo "[run-${RUN_IDX}] Installing synthetic smoke test app via appscmd..."
-/opt/capyloon/api-daemon/appscmd --socket /tmp/apps_service_uds.sock install "$ROOT/tests/smoke-app" \
-    >"$RUN_DIR/appscmd-install.log" 2>&1
-/opt/capyloon/api-daemon/appscmd --socket /tmp/apps_service_uds.sock --json list \
-    > "$RUN_DIR/appscmd-after-install.json"
-
-SMOKE_APP_URL=$(python3 -c '
-import json, sys, urllib.parse
-apps = json.load(open(sys.argv[1]))
-match = [a for a in apps if a.get("name") == "smoketest"]
-assert match, f"smoketest not found in {[a.get(\"name\") for a in apps]}"
-manifest_url = match[0]["manifest_url"]
-u = urllib.parse.urlparse(manifest_url)
-print(f"{u.scheme}://{u.netloc}/index.html")
-' "$RUN_DIR/appscmd-after-install.json")
-SMOKE_HOST=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.urlparse(sys.argv[1]).hostname)' "$SMOKE_APP_URL")
-echo "[run-${RUN_IDX}] Resolved smoke test app URL: ${SMOKE_APP_URL}"
-
-curl --compressed -fsS --max-time 5 --resolve "${SMOKE_HOST}:8081:127.0.0.1" "$SMOKE_APP_URL" \
-    | grep -q "SMOKE READY" || { echo "ERROR: smoke-app HTTP verification failed" >&2; exit 1; }
 
 echo "[run-${RUN_IDX}] Launching b2g (${WIN_W}x${WIN_H}, fresh disposable profile)..."
 /opt/capyloon/b2g/b2g --type=desktop "--size=${WIN_W}x${WIN_H}" \
@@ -328,6 +297,48 @@ echo "[run-${RUN_IDX}] Capturing shell frame (WIN_ID=${WIN_ID})..."
 import -window root "$RUN_DIR/shell.png"
 SHELL_METRICS=$(python3 "$ROOT/scripts/verify-frames.py" check-shell "$RUN_DIR/shell.png")
 echo "[run-${RUN_IDX}] Shell frame verified: ${SHELL_METRICS}"
+
+echo "[run-${RUN_IDX}] Waiting for api-daemon AppsService Running state via appscmd..."
+APPS_READY=0
+for _ in $(seq 1 40); do
+    check_alive
+    if /opt/capyloon/api-daemon/appscmd --socket /tmp/apps_service_uds.sock --json list \
+        > "$RUN_DIR/appscmd-initial.json" 2>/dev/null && [ -s "$RUN_DIR/appscmd-initial.json" ]; then
+        APPS_READY=1
+        break
+    fi
+    sleep 0.5
+done
+[ "$APPS_READY" -eq 1 ] || { echo "ERROR: appscmd list failed (AppsService did not reach Running)" >&2; exit 1; }
+
+python3 -c '
+import json, sys
+apps = json.load(open(sys.argv[1]))
+names = {a["name"] for a in apps}
+assert {"system", "homescreen"} <= names, f"Missing core apps: {names}"
+print(f"appscmd initial list OK ({len(apps)} apps)")
+' "$RUN_DIR/appscmd-initial.json"
+
+echo "[run-${RUN_IDX}] Installing synthetic smoke test app via appscmd..."
+/opt/capyloon/api-daemon/appscmd --socket /tmp/apps_service_uds.sock install "$ROOT/tests/smoke-app" \
+    >"$RUN_DIR/appscmd-install.log" 2>&1
+/opt/capyloon/api-daemon/appscmd --socket /tmp/apps_service_uds.sock --json list \
+    > "$RUN_DIR/appscmd-after-install.json"
+
+SMOKE_APP_URL=$(python3 -c '
+import json, sys, urllib.parse
+apps = json.load(open(sys.argv[1]))
+match = [a for a in apps if a.get("name") == "smoketest"]
+assert match, f"smoketest not found in {[a.get(\"name\") for a in apps]}"
+manifest_url = match[0]["manifest_url"]
+u = urllib.parse.urlparse(manifest_url)
+print(f"{u.scheme}://{u.netloc}/index.html")
+' "$RUN_DIR/appscmd-after-install.json")
+SMOKE_HOST=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.urlparse(sys.argv[1]).hostname)' "$SMOKE_APP_URL")
+echo "[run-${RUN_IDX}] Resolved smoke test app URL: ${SMOKE_APP_URL}"
+
+curl --compressed -fsS --max-time 5 --resolve "${SMOKE_HOST}:8081:127.0.0.1" "$SMOKE_APP_URL" \
+    | grep -q "SMOKE READY" || { echo "ERROR: smoke-app HTTP verification failed" >&2; exit 1; }
 
 open_via_ctrl_t() {
     xdotool windowactivate --sync "$WIN_ID" 2>/dev/null || true
