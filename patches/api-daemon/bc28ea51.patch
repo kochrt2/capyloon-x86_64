@@ -1,0 +1,53 @@
+From bc28ea51a50ab8d72a6dde040d0997f2c31bc408 Mon Sep 17 00:00:00 2001
+From: Seinlin Li <seinlin.li@kaiostech.com>
+Date: Thu, 27 Apr 2023 16:04:43 -0700
+Subject: [PATCH] Bug 135017 - Part 1: Fix the setTimeout interval problem for
+ reconnect. r=fabrice.desre
+
+---
+ common/client/src/session.js | 13 +++++--------
+ 1 file changed, 5 insertions(+), 8 deletions(-)
+
+diff --git a/common/client/src/session.js b/common/client/src/session.js
+index ae22cfc0..18a13f2d 100644
+--- a/common/client/src/session.js
++++ b/common/client/src/session.js
+@@ -569,9 +569,9 @@ export class Session {
+         // test previouse conncted state here to trigger callbacks
+         if (this.connected) {
+           if (typeof this.session_state.onsessiondisconnected === "function") {
+-            this.connected = false;
+             this.session_state.onsessiondisconnected();
+           }
++          this.connected = false;
+         } else {
+           if (
+             typeof this.session_state.onsessionconnectionerror === "function"
+@@ -590,6 +590,9 @@ export class Session {
+   }
+ 
+   wait_reopen() {
++    if (this.reconnect_interval < 8000) {
++      this.reconnect_interval = this.reconnect_interval * 2;
++    }
+     setTimeout(
+       () => {
+         if (this.connected) {
+@@ -610,13 +613,7 @@ export class Session {
+           this.reconnect();
+         }
+       },
+-      () => {
+-        this.reconnect_interval = this.reconnect_interval * 2;
+-        if (this.reconnect_interval > 8000) {
+-          return 8000;
+-        }
+-        return this.reconnect_interval;
+-      }
++      this.reconnect_interval
+     );
+   }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

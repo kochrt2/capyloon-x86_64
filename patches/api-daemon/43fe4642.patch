@@ -1,0 +1,45 @@
+From 43fe4642a7ccfdee7e1c00dbd93c031f1be86790 Mon Sep 17 00:00:00 2001
+From: Seinlin Li <seinlin.li@kaiostech.com>
+Date: Sat, 11 Mar 2023 12:38:13 -0800
+Subject: [PATCH] Bug 134201 - Unregister FinalizationRegistry on disconnected.
+ r=fabrice.desre
+
+---
+ common/client/src/session.js | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/common/client/src/session.js b/common/client/src/session.js
+index 5a058ea6..ae22cfc0 100644
+--- a/common/client/src/session.js
++++ b/common/client/src/session.js
+@@ -69,7 +69,17 @@ export class Session {
+     // Use the (id, service id) tuple as a held value to send the release
+     // message in the finalization callback.
+     let value = { id: object.id, service: object.service_id };
+-    this.objectRegistry.register(object, value);
++    this.objectRegistry.register(object, value, this.services);
++  }
++
++  // On session disconnected, need to unregister the FinalizationRegistry
++  // to avoid unnecessary release after api-daemon is reconnected.
++  unRegisterObjects() {
++    try {
++        this.objectRegistry.unregister(this.services);
++    } catch(e) {
++        console.log(`[${location.host}]: unregister FinalizationRegistry error: ${e}`);
++    }
+   }
+ 
+   /**
+@@ -552,6 +562,8 @@ export class Session {
+         break;
+       case "error":
+       case "closed":
++        // Unregister all objects registered in FinalizationRegistry.
++        this.unRegisterObjects();
+         // Previously connected, we see it as disconnected,
+         // otherwise, we see it connectionfailed
+         // test previouse conncted state here to trigger callbacks
+-- 
+2.54.0 (Apple Git-157)
+

@@ -4,9 +4,27 @@ on:
   workflow_dispatch:
     inputs:
       reuse_build_run_id:
-        description: "Optional prior workflow run ID to reuse Gecko+Daemons artifacts (leave empty for a clean full build)"
+        description: "Optional prior run ID to reuse BOTH Gecko+Daemons artifacts (leave empty to rebuild)"
         required: false
         default: ""
+        type: string
+      reuse_gecko_run_id:
+        description: "Optional prior run ID to reuse ONLY pinned Gecko artifact (e.g. 50504890620)"
+        required: false
+        default: "50504890620"
+        type: string
+      api_daemon_patchset:
+        description: "api-daemon client patchset: none | reconnect-client (43fe4642 + bc28ea51)"
+        required: false
+        default: "reconnect-client"
+        type: choice
+        options:
+          - none
+          - reconnect-client
+      baseline_deb_run_id:
+        description: "Optional baseline unpatched .deb run ID for Stage 4 A/B Contacts restart test (e.g. 50513326022)"
+        required: false
+        default: "50513326022"
         type: string
 
 permissions:
@@ -16,7 +34,7 @@ permissions:
 jobs:
   build-gecko:
     name: Gecko x86_64 Linux
-    if: ${{ inputs.reuse_build_run_id == '' }}
+    if: ${{ inputs.reuse_build_run_id == '' && inputs.reuse_gecko_run_id == '' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 350
     steps:
@@ -53,7 +71,9 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Build pinned services
+      - name: Build pinned services (patchset=${{ inputs.api_daemon_patchset }})
+        env:
+          API_DAEMON_PATCHSET: ${{ inputs.api_daemon_patchset }}
         run: bash scripts/build-daemons.sh
       - name: Record source revisions and checksums
         run: |
@@ -63,7 +83,7 @@ jobs:
             git -C "$repo" rev-parse HEAD >> output/daemon-source-revisions.txt
           done
           sha256sum output/*.tar.xz > output/daemon-sha256.txt
-          cat output/daemon-source-revisions.txt output/daemon-sha256.txt
+          cat output/daemon-source-revisions.txt output/api-daemon-patches.txt output/daemon-sha256.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: capyloon-daemons-linux-x86_64
@@ -71,6 +91,8 @@ jobs:
             output/*.tar.xz
             output/daemon-source-revisions.txt
             output/daemon-sha256.txt
+            output/api-daemon-patches.txt
+            output/session.js
           retention-days: 7
           if-no-files-found: error
 
@@ -83,25 +105,25 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Download Gecko artifact (current run)
-        if: ${{ inputs.reuse_build_run_id == '' }}
+        if: ${{ inputs.reuse_build_run_id == '' && inputs.reuse_gecko_run_id == '' }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: capyloon-gecko-linux-x86_64
           path: work/artifacts/capyloon-gecko-linux-x86_64
+      - name: Download Gecko artifact (reused run)
+        if: ${{ inputs.reuse_build_run_id != '' || inputs.reuse_gecko_run_id != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: capyloon-gecko-linux-x86_64
+          path: work/artifacts/capyloon-gecko-linux-x86_64
+          run-id: ${{ inputs.reuse_build_run_id || inputs.reuse_gecko_run_id }}
+          github-token: ${{ github.token }}
       - name: Download Daemons artifact (current run)
         if: ${{ inputs.reuse_build_run_id == '' }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: capyloon-daemons-linux-x86_64
           path: work/artifacts/capyloon-daemons-linux-x86_64
-      - name: Download Gecko artifact (reused run)
-        if: ${{ inputs.reuse_build_run_id != '' }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: capyloon-gecko-linux-x86_64
-          path: work/artifacts/capyloon-gecko-linux-x86_64
-          run-id: ${{ inputs.reuse_build_run_id }}
-          github-token: ${{ github.token }}
       - name: Download Daemons artifact (reused run)
         if: ${{ inputs.reuse_build_run_id != '' }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -112,6 +134,11 @@ jobs:
           github-token: ${{ github.token }}
       - name: Build desktop .deb (pinned Nutria, loopback HTTP, no ISO/plymouth)
         run: bash scripts/build-deb.sh
+      - name: Preserve api-daemon patch metadata alongside .deb
+        run: |
+          if [ -f work/artifacts/capyloon-daemons-linux-x86_64/api-daemon-patches.txt ]; then
+            cp -v work/artifacts/capyloon-daemons-linux-x86_64/api-daemon-patches.txt output/
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: capyloon-deb-linux-x86_64
@@ -119,6 +146,7 @@ jobs:
             output/capyloon-desktop_*.deb
             output/deb-sha256.txt
             output/nutria-source-revision.txt
+            output/api-daemon-patches.txt
           retention-days: 7
           if-no-files-found: error
 
@@ -143,5 +171,36 @@ jobs:
         with:
           name: capyloon-smoke-test-linux-x86_64
           path: output/smoke-test
+          retention-days: 7
+          if-no-files-found: warn
+
+  ab-reconnect-test:
+    name: Stage 4 A/B Contacts api-daemon restart test
+    needs: [package-deb]
+    if: ${{ !cancelled() && needs.package-deb.result == 'success' && inputs.baseline_deb_run_id != '' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download baseline unpatched .deb
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: capyloon-deb-linux-x86_64
+          path: work/baseline-deb
+          run-id: ${{ inputs.baseline_deb_run_id }}
+          github-token: ${{ github.token }}
+      - name: Download patched candidate .deb
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: capyloon-deb-linux-x86_64
+          path: work/patched-deb
+      - name: Run Stage 4 A/B Contacts api-daemon restart comparison under Xvfb
+        run: bash scripts/ab-reconnect-test.sh
+      - name: Upload Stage 4 A/B logs, diffs, and screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: capyloon-stage4-ab-reconnect-linux-x86_64
+          path: output/ab-reconnect
           retention-days: 7
           if-no-files-found: warn

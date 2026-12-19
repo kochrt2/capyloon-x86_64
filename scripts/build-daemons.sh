@@ -1,9 +1,15 @@
 #!/bin/bash
 # Stage 2: Build the pinned Rust daemons for x86_64 Linux.
+# Optional Stage 4 support: set API_DAEMON_PATCHSET=reconnect-client to apply
+# patches/api-daemon/43fe4642.patch then bc28ea51.patch after pinned checkout
+# and before packaging http_root shared JS (phone SMS/STK patches excluded).
+#
 # Produces (artifact layouts must match nutria builder expectations):
 #   output/api-daemon-x86_64-unknown-linux-gnu.tar.xz  (prebuilts/<target>/{api-daemon,appscmd} + prebuilts/http_root)
 #   output/b2ghald-x86_64-unknown-linux-gnu.tar.xz     (prebuilts/<target>/{b2ghald,b2ghalctl})
 #   output/ipfsd-x86_64-unknown-linux-gnu.tar.xz       (prebuilts/<target>/ipfsd)
+#   output/api-daemon-patches.txt                      (applied patchset + SHA-256 digests)
+#   output/session.js                                  (built shared session.js for inspection)
 set -euo pipefail
 
 ROOT="${GITHUB_WORKSPACE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -11,6 +17,7 @@ ROOT="${GITHUB_WORKSPACE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 source "$ROOT/pins.env"
 
 TARGET="$TARGET_TRIPLE"
+PATCHSET="${API_DAEMON_PATCHSET:-none}"
 mkdir -p "$ROOT/output"
 cd "$ROOT"
 
@@ -20,13 +27,60 @@ rustup toolchain install "$RUST_B2GHALD" --profile minimal 2>&1 | tail -1
 rustc "+${RUST_DAEMONS}" --version
 rustc "+${RUST_B2GHALD}" --version
 
+apply_verified_patch() {
+    local rel_path="$1"
+    local expected_sha="$2"
+    local full_path="$ROOT/$rel_path"
+    [ -f "$full_path" ] || { echo "ERROR: missing patch file $full_path" >&2; exit 1; }
+    local actual_sha
+    actual_sha=$(sha256sum "$full_path" | awk '{print $1}')
+    if [ "$actual_sha" != "$expected_sha" ]; then
+        echo "ERROR: patch SHA-256 mismatch for $rel_path" >&2
+        echo "  expected: $expected_sha" >&2
+        echo "  actual:   $actual_sha" >&2
+        exit 1
+    fi
+    git apply --check "$full_path" || {
+        echo "ERROR: patch does not apply cleanly: $rel_path" >&2
+        exit 1
+    }
+    git apply "$full_path"
+    echo "Applied verified patch: $rel_path ($actual_sha)"
+    printf 'patch %s %s\n' "$rel_path" "$actual_sha" >> "$ROOT/output/api-daemon-patches.txt"
+}
+
 ############################
 # api-daemon
 ############################
-echo "==== api-daemon ($API_DAEMON_COMMIT) ===="
+echo "==== api-daemon ($API_DAEMON_COMMIT, patchset=$PATCHSET) ===="
 bash "$ROOT/scripts/git-checkout-pinned.sh" "$API_DAEMON_REPO" "$ROOT/api-daemon" "$API_DAEMON_COMMIT"
 cd "$ROOT/api-daemon"
 [ "$(git rev-parse HEAD)" = "$API_DAEMON_COMMIT" ] || { echo "ERROR: api-daemon commit mismatch" >&2; exit 1; }
+
+: > "$ROOT/output/api-daemon-patches.txt"
+printf 'api-daemon %s\n' "$API_DAEMON_COMMIT" >> "$ROOT/output/api-daemon-patches.txt"
+printf 'patchset %s\n' "$PATCHSET" >> "$ROOT/output/api-daemon-patches.txt"
+
+case "$PATCHSET" in
+    none)
+        echo "No api-daemon patches requested (baseline)."
+        ;;
+    reconnect-client)
+        echo "Applying reconnect-client candidate patchset (43fe4642 -> bc28ea51)..."
+        apply_verified_patch "$API_DAEMON_PATCH_43FE4642" "$API_DAEMON_PATCH_43FE4642_SHA256"
+        apply_verified_patch "$API_DAEMON_PATCH_BC28EA51" "$API_DAEMON_PATCH_BC28EA51_SHA256"
+        ;;
+    *)
+        echo "ERROR: unsupported API_DAEMON_PATCHSET='$PATCHSET' (expected 'none' or 'reconnect-client')" >&2
+        exit 1
+        ;;
+esac
+
+SESSION_JS_SHA=$(sha256sum common/client/src/session.js | awk '{print $1}')
+printf 'session.js %s\n' "$SESSION_JS_SHA" >> "$ROOT/output/api-daemon-patches.txt"
+cp common/client/src/session.js "$ROOT/output/session.js"
+echo "session.js SHA-256: $SESSION_JS_SHA"
+
 rm -rf prebuilts
 mkdir -p "prebuilts/$TARGET"
 
@@ -61,6 +115,9 @@ gzip --recursive --best --force prebuilts/http_root || true
 echo "http_root contents:"
 find prebuilts/http_root -type f | sort | head -20
 [ -f prebuilts/http_root/api/v1/shared/core.js.gz ] || { echo "ERROR: http_root missing shared/core.js.gz" >&2; exit 1; }
+[ -f prebuilts/http_root/api/v1/shared/session.js.gz ] || { echo "ERROR: http_root missing shared/session.js.gz" >&2; exit 1; }
+SESSION_GZ_SHA=$(sha256sum prebuilts/http_root/api/v1/shared/session.js.gz | awk '{print $1}')
+printf 'session.js.gz %s\n' "$SESSION_GZ_SHA" >> "$ROOT/output/api-daemon-patches.txt"
 tar cJf "$ROOT/output/api-daemon-$TARGET.tar.xz" prebuilts
 cd "$ROOT"
 
@@ -94,4 +151,5 @@ cp target/release/iroh "prebuilts/$TARGET/ipfsd"
 tar cJf "$ROOT/output/ipfsd-$TARGET.tar.xz" prebuilts
 cd "$ROOT"
 
+cat "$ROOT/output/api-daemon-patches.txt"
 ls -la "$ROOT/output"
