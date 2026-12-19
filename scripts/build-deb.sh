@@ -180,7 +180,8 @@ DEB_NAME=$(basename "$DEB_SRC")
 cp -v "$DEB_SRC" "$ROOT/output/$DEB_NAME"
 
 dpkg-deb --info "$ROOT/output/$DEB_NAME"
-dpkg-deb --contents "$ROOT/output/$DEB_NAME" | head -40
+dpkg-deb --contents "$ROOT/output/$DEB_NAME" > "$ROOT/work/deb-contents.txt"
+head -40 "$ROOT/work/deb-contents.txt"
 
 (cd "$ROOT/output" && sha256sum "$DEB_NAME" > deb-sha256.txt)
 cat "$ROOT/output/deb-sha256.txt"
