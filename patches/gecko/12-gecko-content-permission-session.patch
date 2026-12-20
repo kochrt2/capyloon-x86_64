@@ -1,0 +1,25 @@
+--- a/b2g/components/ContentPermissionPrompt.sys.mjs
++++ b/b2g/components/ContentPermissionPrompt.sys.mjs
+@@ -99,16 +99,14 @@
+ 
+     // Since only `installed apps` are listed in permission settings UI,
+     // `installed apps` and `webpages` are handled differently.
+-    if (hasDefaultPermissions(principal)) {
++    if (hasDefaultPermissions(principal) && remember) {
+       // For installed apps, set the permission permanently
+-      // only if `remember` is set to true
+-      if (remember) {
+-        Services.perms.addFromPrincipal(principal, perm.permission, action);
+-      }
++      // only if `remember` is set to true.
++      Services.perms.addFromPrincipal(principal, perm.permission, action);
+     } else if (!PERMISSION_NO_SESSION.includes(perm.permission)) {
+-      // For webpages, we could not permanently set the permission, since
+-      // there is no other UI for user to revoke. However, we still set the
+-      // permission to this session, to avoid endless prompts.
++      // For webpages (no revoke UI) or installed apps when `remember` is
++      // false, record the decision for this session so APIs such as
++      // `new Notification(...)` succeed without persisting permanently.
+       Services.perms.addFromPrincipal(
+         principal,
+         perm.permission,

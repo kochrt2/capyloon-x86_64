@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Analyze Stage 4 A/B api-daemon restart logs for baseline vs patched arms."""
+"""Analyze Phase A1 A/B api-daemon restart logs for baseline vs patched arms."""
 
+import argparse
 import json
 import pathlib
 import re
@@ -22,6 +23,8 @@ def parse_gecko_log(path: pathlib.Path, markers: dict) -> dict:
     contacts_list_updates = []
     release_events = []
     post_restart_errors = []
+    content_permission_errors = []
+    contacts_add_failures = []
     contacts_reconnect_ms = None
 
     for raw in lines:
@@ -80,7 +83,14 @@ def parse_gecko_log(path: pathlib.Path, markers: dict) -> dict:
             if "object #" in msg or "FinalizationRegistry" in msg:
                 release_events.append({"ts_ms": ts_ms, "msg": msg})
 
+        if "ContentPermissionPrompt" in msg and any(
+            k in msg for k in ("Error", "Exception", "SyntaxError", "ReferenceError", "TypeError", "error")
+        ):
+            content_permission_errors.append({"ts_ms": ts_ms, "msg": msg})
+
         if ts_ms is not None and post_add_start <= ts_ms < reload_start:
+            if "ContactsManager: Failed to add contact" in msg:
+                contacts_add_failures.append({"ts_ms": ts_ms, "msg": msg})
             if any(
                 k in msg
                 for k in (
@@ -105,6 +115,9 @@ def parse_gecko_log(path: pathlib.Path, markers: dict) -> dict:
     ]
 
     before_counts = [u["count"] for u in contacts_list_updates if u["phase"] == "before_outage"]
+    post_reconnect_counts = [
+        u["count"] for u in contacts_list_updates if u["phase"] == "during_or_post_outage"
+    ]
     live_post_counts = [u["count"] for u in contacts_list_updates if u["phase"] == "after_restart_live"]
     reload_counts = [u["count"] for u in contacts_list_updates if u["phase"] == "after_reload"]
 
@@ -118,9 +131,13 @@ def parse_gecko_log(path: pathlib.Path, markers: dict) -> dict:
         "release_or_finalization_events": release_events[:30],
         "contacts_list_updates": contacts_list_updates,
         "contacts_before_restart_count": before_counts[-1] if before_counts else None,
+        "contacts_post_reconnect_recovery_counts": post_reconnect_counts,
         "contacts_after_restart_live_updated": len(live_post_counts) > 0,
         "contacts_after_restart_live_counts": live_post_counts,
+        "contacts_after_restart_live_final_count": live_post_counts[-1] if live_post_counts else None,
         "contacts_after_reload_count": reload_counts[-1] if reload_counts else None,
+        "contacts_add_failures_after_restart": contacts_add_failures,
+        "content_permission_prompt_errors": content_permission_errors,
         "post_restart_error_lines": post_restart_errors[:40],
     }
 
@@ -166,6 +183,12 @@ def parse_daemon_phase2(path: pathlib.Path) -> dict:
 def analyze_arm(arm_dir: pathlib.Path) -> dict:
     meta = json.loads((arm_dir / "meta.json").read_text(encoding="utf-8"))
     session_check = json.loads((arm_dir / "session-js-check.json").read_text(encoding="utf-8"))
+    omni_check_path = arm_dir / "omni-ja-check.json"
+    omni_check = (
+        json.loads(omni_check_path.read_text(encoding="utf-8"))
+        if omni_check_path.exists()
+        else None
+    )
     gecko_analysis = parse_gecko_log(arm_dir / "gecko.log", meta["timestamps_ms"])
     daemon2 = parse_daemon_phase2(arm_dir / "api-daemon-phase2.log")
     return {
@@ -176,24 +199,76 @@ def analyze_arm(arm_dir: pathlib.Path) -> dict:
         "session_js_gz_sha256": meta["session_js_gz_sha256"],
         "outage_duration_ms": meta["timestamps_ms"]["outage_end_ms"] - meta["timestamps_ms"]["outage_start_ms"],
         "session_js_unit_check": session_check,
+        "omni_ja_check": omni_check,
         "gecko_live_observation": gecko_analysis,
         "api_daemon_phase2": daemon2,
     }
 
 
-def main() -> int:
-    if len(sys.argv) != 4:
-        print("Usage: analyze-ab-reconnect.py <baseline-dir> <patched-dir> <out-json>", file=sys.stderr)
-        return 2
-    base_dir = pathlib.Path(sys.argv[1])
-    patch_dir = pathlib.Path(sys.argv[2])
-    out_path = pathlib.Path(sys.argv[3])
+def assert_phase_a1(report: dict) -> None:
+    h = report["highlights"]
+    b_geo = report["baseline"]["gecko_live_observation"]
+    p_geo = report["patched"]["gecko_live_observation"]
+    p_omni = report["patched"].get("omni_ja_check")
 
-    baseline = analyze_arm(base_dir)
-    patched = analyze_arm(patch_dir)
+    errors: list[str] = []
+    if h["patched_backoff_delays_ms"] != [1000, 2000, 4000, 8000, 8000]:
+        errors.append(f"patched backoff mismatch: {h['patched_backoff_delays_ms']}")
+    if not h["patched_unregister_on_disconnect"]:
+        errors.append("patched session.js did not call unregister on disconnect")
+    if not p_omni or p_omni.get("status") != "already_patched":
+        errors.append(f"patched omni.ja missing patch 12: {p_omni}")
+    if p_geo["content_permission_prompt_errors"]:
+        errors.append(
+            f"patched gecko had ContentPermissionPrompt errors: {p_geo['content_permission_prompt_errors']}"
+        )
+    if h["patched_contacts_before_restart"] != 1:
+        errors.append(f"patched contacts_before_restart != 1 ({h['patched_contacts_before_restart']})")
+    if not h["patched_contacts_ws_reconnected"]:
+        errors.append("patched Contacts WebSocket did not reconnect after restart")
+    if not h["patched_contacts_after_restart_live_updated"]:
+        errors.append("patched Contacts did NOT update live after restart without reload")
+    if h["patched_contacts_after_restart_live_final_count"] != 2:
+        errors.append(
+            f"patched contacts_after_restart_live_final_count != 2 ({h['patched_contacts_after_restart_live_final_count']})"
+        )
+    if p_geo["contacts_add_failures_after_restart"]:
+        errors.append(
+            f"patched ContactsManager failed to add contact after restart: {p_geo['contacts_add_failures_after_restart']}"
+        )
+    if h["patched_contacts_after_reload_count"] != 2:
+        errors.append(
+            f"patched contacts_after_reload_count != 2 ({h['patched_contacts_after_reload_count']})"
+        )
+    # Control sanity checks on baseline arm
+    if b_geo["contacts_before_restart_count"] != 1:
+        errors.append(f"baseline contacts_before_restart != 1 ({b_geo['contacts_before_restart_count']})")
+    if b_geo["contacts_after_restart_live_updated"]:
+        errors.append("baseline unexpectedly updated live after restart without reload")
+    if b_geo["contacts_after_reload_count"] != 1:
+        errors.append(f"baseline contacts_after_reload_count != 1 ({b_geo['contacts_after_reload_count']})")
+
+    if errors:
+        print("Phase A1 assertions FAILED:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        sys.exit(1)
+    print("All Phase A1 A/B assertions PASSED!")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--assert-phase-a1", action="store_true", help="Fail non-zero if Phase A1 criteria are not met")
+    parser.add_argument("baseline_dir", type=pathlib.Path)
+    parser.add_argument("patched_dir", type=pathlib.Path)
+    parser.add_argument("out_json", type=pathlib.Path)
+    args = parser.parse_args()
+
+    baseline = analyze_arm(args.baseline_dir)
+    patched = analyze_arm(args.patched_dir)
 
     report = {
-        "comparison": "Stage 4 api-daemon reconnect client patches (43fe4642 + bc28ea51) vs unpatched baseline",
+        "comparison": "Phase A1 reliability fixes (api-daemon 43fe4642+bc28ea51 + Nutria patch 11 + Gecko patch 12) vs unpatched baseline",
         "baseline": baseline,
         "patched": patched,
         "highlights": {
@@ -206,6 +281,11 @@ def main() -> int:
             ],
             "baseline_unregister_on_disconnect": baseline["session_js_unit_check"]["unregister_called_on_disconnect"],
             "patched_unregister_on_disconnect": patched["session_js_unit_check"]["unregister_called_on_disconnect"],
+            "baseline_omni_ja_patched": (baseline.get("omni_ja_check") or {}).get("status") == "already_patched",
+            "patched_omni_ja_patched": (patched.get("omni_ja_check") or {}).get("status") == "already_patched",
+            "patched_content_permission_prompt_errors": len(
+                patched["gecko_live_observation"]["content_permission_prompt_errors"]
+            ),
             "baseline_contacts_ws_reconnected": baseline["gecko_live_observation"]["contacts_ws_reconnected_after_restart"],
             "patched_contacts_ws_reconnected": patched["gecko_live_observation"]["contacts_ws_reconnected_after_restart"],
             "baseline_contacts_ws_reconnect_latency_ms": baseline["gecko_live_observation"]["contacts_ws_reconnect_latency_ms"],
@@ -216,15 +296,19 @@ def main() -> int:
             "patched_phase2_unable_to_find_service_errors": patched["api_daemon_phase2"].get("unable_to_find_service_errors"),
             "baseline_contacts_before_restart": baseline["gecko_live_observation"]["contacts_before_restart_count"],
             "patched_contacts_before_restart": patched["gecko_live_observation"]["contacts_before_restart_count"],
+            "patched_contacts_post_reconnect_recovery_counts": patched["gecko_live_observation"]["contacts_post_reconnect_recovery_counts"],
             "baseline_contacts_after_restart_live_updated": baseline["gecko_live_observation"]["contacts_after_restart_live_updated"],
             "patched_contacts_after_restart_live_updated": patched["gecko_live_observation"]["contacts_after_restart_live_updated"],
+            "patched_contacts_after_restart_live_final_count": patched["gecko_live_observation"]["contacts_after_restart_live_final_count"],
             "baseline_contacts_after_reload_count": baseline["gecko_live_observation"]["contacts_after_reload_count"],
             "patched_contacts_after_reload_count": patched["gecko_live_observation"]["contacts_after_reload_count"],
         },
     }
 
-    out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    args.out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report["highlights"], indent=2))
+    if args.assert_phase_a1:
+        assert_phase_a1(report)
     return 0
 
 

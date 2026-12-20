@@ -15,6 +15,8 @@
 set -euo pipefail
 
 ROOT="${GITHUB_WORKSPACE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+# shellcheck source=../pins.env
+source "$ROOT/pins.env"
 DEB_DIR="${DEB_DIR:-$ROOT/work/deb-artifact}"
 OUT_DIR="${SMOKE_OUT_DIR:-$ROOT/output/smoke-test}"
 LAUNCH_COUNT="${LAUNCH_COUNT:-3}"
@@ -72,6 +74,20 @@ grep -q "MOZ_ENABLE_WAYLAND=1" /opt/capyloon/start.sh || {
     echo "ERROR: desktop integration patch missing from /opt/capyloon/start.sh" >&2
     exit 1
 }
+
+echo "==== verify Phase A1 patched b2g/omni.ja inside unpacked .deb ===="
+SMOKE_OMNI_STATUS=$(python3 "$ROOT/scripts/patch-omni-ja.py" \
+    --omni /opt/capyloon/b2g/omni.ja \
+    --patch "$ROOT/$GECKO_PATCH_12" \
+    --expected-patch-sha256 "$GECKO_PATCH_12_SHA256" \
+    --expected-after-sha256 "$GECKO_CONTENT_PERMISSION_PATCHED_SHA256" \
+    --metadata-out "$OUT_DIR/omni-ja-check.json" \
+    --check-only | python3 -c 'import json, sys; print(json.load(sys.stdin)["status"])')
+[ "$SMOKE_OMNI_STATUS" = "already_patched" ] || {
+    echo "ERROR: unpacked /opt/capyloon/b2g/omni.ja is not patched (status=$SMOKE_OMNI_STATUS)" >&2
+    exit 1
+}
+echo "Verified patched /opt/capyloon/b2g/omni.ja ($GECKO_CONTENT_PERMISSION_PATCHED_SHA256)"
 
 echo "==== verify shared library dependencies ===="
 MISSING_B2G=$(LD_LIBRARY_PATH=/opt/capyloon/b2g ldd /opt/capyloon/b2g/b2g | grep "not found" || true)
@@ -436,6 +452,12 @@ AFTER_LOG_SEEN=$(grep -q "SMOKE_MARKER:AFTER_CLICK" "$RUN_DIR/gecko.log" && echo
 echo "[run-${RUN_IDX}] After-click frame verified (log_marker=${AFTER_LOG_SEEN}): ${AFTER_METRICS}"
 
 rm -f "$RUN_DIR/probe-before.png" "$RUN_DIR/probe-after.png"
+
+if grep -iE "ContentPermissionPrompt.*(Error|Exception|SyntaxError|ReferenceError|TypeError)" "$RUN_DIR/gecko.log" >/dev/null 2>&1; then
+    echo "ERROR: ContentPermissionPrompt JS/load error detected in gecko.log" >&2
+    grep -iE "ContentPermissionPrompt" "$RUN_DIR/gecko.log" >&2 || true
+    exit 1
+fi
 
 python3 -c '
 import json, sys

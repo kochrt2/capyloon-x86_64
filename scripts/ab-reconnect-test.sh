@@ -1,10 +1,13 @@
 #!/bin/bash
-# Stage 4: Controlled A/B Xvfb test comparing unpatched baseline api-daemon
-# session.js vs patched candidate (43fe4642 + bc28ea51) across a real
-# api-daemon restart while the Contacts app is open.
+# Phase A1: Controlled A/B Xvfb test comparing unpatched baseline .deb vs
+# Phase A1 reliability .deb (api-daemon 43fe4642 + bc28ea51, Nutria patch 11
+# handle-invalidation/observer recovery, Gecko patch 12 ContentPermissionPrompt
+# in b2g/omni.ja) across a real 10s api-daemon restart while Contacts is open.
 set -euo pipefail
 
 ROOT="${GITHUB_WORKSPACE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+# shellcheck source=../pins.env
+source "$ROOT/pins.env"
 BASELINE_DEB_DIR="${BASELINE_DEB_DIR:-$ROOT/work/baseline-deb}"
 PATCHED_DEB_DIR="${PATCHED_DEB_DIR:-$ROOT/work/patched-deb}"
 OUT_DIR="${AB_OUT_DIR:-$ROOT/output/ab-reconnect}"
@@ -66,6 +69,27 @@ run_arm() {
     session_js_sha=$(sha256sum "$arm_dir/session.js" | awk '{print $1}')
     echo "[${arm}] session.js SHA-256:    ${session_js_sha}"
     echo "[${arm}] session.js.gz SHA-256: ${session_gz_sha}"
+
+    # Verify b2g/omni.ja ContentPermissionPrompt.sys.mjs state for this arm
+    python3 "$ROOT/scripts/patch-omni-ja.py" \
+        --omni /opt/capyloon/b2g/omni.ja \
+        --patch "$ROOT/$GECKO_PATCH_12" \
+        --expected-patch-sha256 "$GECKO_PATCH_12_SHA256" \
+        --expected-after-sha256 "$GECKO_CONTENT_PERMISSION_PATCHED_SHA256" \
+        --metadata-out "$arm_dir/omni-ja-check.json" \
+        --check-only >/dev/null
+    python3 -c '
+import json, sys
+arm, check_path, unpatched_sha, patched_sha = sys.argv[1:5]
+r = json.load(open(check_path))
+if arm == "baseline":
+    assert r["status"] == "patched", f"baseline omni.ja unexpectedly already patched: {r}"
+    assert r["entry_before_sha256"] == unpatched_sha, f"baseline omni.ja sha mismatch: {r}"
+elif arm == "patched":
+    assert r["status"] == "already_patched", f"patched omni.ja missing patch 12: {r}"
+    assert r["entry_before_sha256"] == patched_sha, f"patched omni.ja sha mismatch: {r}"
+print(f"[{arm}] b2g/omni.ja ContentPermissionPrompt check OK (status={r[\"status\"]}, sha={r[\"entry_before_sha256\"][:12]})")
+' "$arm" "$arm_dir/omni-ja-check.json" "$GECKO_CONTENT_PERMISSION_UNPATCHED_SHA256" "$GECKO_CONTENT_PERMISSION_PATCHED_SHA256"
 
     node "$ROOT/scripts/verify-session-js.mjs" "$run_home/shared-js" | tee "$arm_dir/session-js-check.json"
 
@@ -407,15 +431,58 @@ sys.exit(1)
     sleep 0.5
 done
 echo "[${ARM}] Contacts WebSocket reconnected after restart: ${RECONNECTED}"
-sleep 3.0
+if [ "$ARM" = "patched" ]; then
+    # Wait for Nutria ContactsManager._handleSessionReconnected() observer + refresh
+    for _ in $(seq 1 20); do
+        if python3 -c '
+import re, sys
+cutoff = int(sys.argv[2])
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    m = re.match(r"^\[(\d+)\]\s*(.*)$", line)
+    if m and int(m.group(1)) >= cutoff and "Contacts list updated:" in m.group(2):
+        sys.exit(0)
+sys.exit(1)
+' "$ARM_DIR/gecko.log" "$OUTAGE_END_MS"; then
+            break
+        fi
+        sleep 0.5
+    done
+    sleep 1.5
+else
+    sleep 3.0
+fi
 import -window root "$ARM_DIR/contacts-after-reconnect.png"
 
-echo "[${ARM}] Testing already-open Contacts cached handle: attempting to add Bob AfterRestart..."
+echo "[${ARM}] Testing already-open Contacts WITHOUT reload: adding Bob AfterRestart (555-0101)..."
 POST_ADD_START_MS=$(now_ms)
 add_contact_via_ui "Bob AfterRestart" "555-0101" "bob@example.invalid" "$ARM_DIR/contacts-add-form-after.png"
-# Wait 8s to observe either live update or stale-handle failure/hang
-sleep 8.0
-import -window root "$ARM_DIR/contacts-after-restart-add-attempt.png"
+if [ "$ARM" = "patched" ]; then
+    LIVE_SAVED=0
+    for _ in $(seq 1 30); do
+        kill -0 "$B2G_PID" 2>/dev/null || { echo "ERROR: b2g crashed after adding Bob AfterRestart" >&2; exit 1; }
+        if python3 -c '
+import re, sys
+cutoff = int(sys.argv[2])
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    m = re.match(r"^\[(\d+)\]\s*(.*)$", line)
+    if m and int(m.group(1)) >= cutoff and "Contacts list updated: 2 contacts" in m.group(2):
+        sys.exit(0)
+sys.exit(1)
+' "$ARM_DIR/gecko.log" "$POST_ADD_START_MS"; then
+            LIVE_SAVED=1
+            break
+        fi
+        sleep 0.5
+    done
+    sleep 1.5
+    import -window root "$ARM_DIR/contacts-after-restart-add-attempt.png"
+    cp "$ARM_DIR/contacts-after-restart-add-attempt.png" "$ARM_DIR/contacts-after-restart-live.png"
+    echo "[${ARM}] Bob AfterRestart live save observed (count=2, no reload): ${LIVE_SAVED}"
+else
+    # Wait 8s on baseline arm to observe stale-handle failure
+    sleep 8.0
+    import -window root "$ARM_DIR/contacts-after-restart-add-attempt.png"
+fi
 
 echo "[${ARM}] Reloading Contacts (Ctrl+r) to test fresh ApiDaemon recovery..."
 RELOAD_START_MS=$(now_ms)
@@ -484,8 +551,9 @@ DRIVER_EOF
 run_arm "baseline" "$BASELINE_DEB"
 run_arm "patched" "$PATCHED_DEB"
 
-echo "==== Generating Stage 4 A/B comparison summary ===="
+echo "==== Generating Phase A1 A/B comparison summary & enforcing assertions ===="
 python3 "$ROOT/scripts/analyze-ab-reconnect.py" \
+    --assert-phase-a1 \
     "$OUT_DIR/baseline" "$OUT_DIR/patched" "$OUT_DIR/ab-summary.json"
 diff -u "$OUT_DIR/baseline/session.js" "$OUT_DIR/patched/session.js" > "$OUT_DIR/session.js.diff" || true
 cat "$OUT_DIR/session.js.diff"

@@ -14,9 +14,9 @@ on:
         default: "50504890620"
         type: string
       reuse_daemons_run_id:
-        description: "Optional prior run ID to reuse freshly-built Daemons artifact"
+        description: "Optional prior run ID to reuse freshly-built patched Daemons artifact (e.g. 50550704308)"
         required: false
-        default: ""
+        default: "50550704308"
         type: string
       api_daemon_patchset:
         description: "api-daemon client patchset: none | reconnect-client (43fe4642 + bc28ea51)"
@@ -66,6 +66,7 @@ jobs:
             output/*.tar.bz2
             output/gecko-source-revision.txt
             output/gecko-sha256.txt
+            output/gecko-patches.txt
           retention-days: 7
           if-no-files-found: error
 
@@ -152,6 +153,8 @@ jobs:
             output/deb-sha256.txt
             output/nutria-source-revision.txt
             output/api-daemon-patches.txt
+            output/omni-ja-patch.json
+            output/phase-a1-patches.txt
           retention-days: 7
           if-no-files-found: error
 
@@ -180,7 +183,7 @@ jobs:
           if-no-files-found: warn
 
   ab-reconnect-test:
-    name: Stage 4 A/B Contacts api-daemon restart test
+    name: Phase A1 A/B Contacts api-daemon restart test
     needs: [package-deb]
     if: ${{ !cancelled() && needs.package-deb.result == 'success' && inputs.baseline_deb_run_id != '' }}
     runs-on: ubuntu-22.04
@@ -194,18 +197,18 @@ jobs:
           path: work/baseline-deb
           run-id: ${{ inputs.baseline_deb_run_id }}
           github-token: ${{ github.token }}
-      - name: Download patched candidate .deb
+      - name: Download Phase A1 patched .deb
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: capyloon-deb-linux-x86_64
           path: work/patched-deb
-      - name: Run Stage 4 A/B Contacts api-daemon restart comparison under Xvfb
+      - name: Run Phase A1 A/B Contacts api-daemon restart verification under Xvfb
         run: bash scripts/ab-reconnect-test.sh
-      - name: Upload Stage 4 A/B logs, diffs, and screenshots
+      - name: Upload Phase A1 A/B logs, diffs, and screenshots
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: capyloon-stage4-ab-reconnect-linux-x86_64
+          name: capyloon-phase-a1-ab-reconnect-linux-x86_64
           path: output/ab-reconnect
           retention-days: 7
           if-no-files-found: warn

@@ -1,0 +1,760 @@
+--- a/apps/shared/js/api_daemon.js
++++ b/apps/shared/js/api_daemon.js
+@@ -24,12 +24,14 @@
+   });
+ }
+ 
+-export class ApiDaemon {
++export class ApiDaemon extends EventTarget {
+   constructor(config, global) {
++    super();
+     console.log(`ApiDaemon [${window.location.hostname}] constructor`);
+     this.port = config.port;
+     this.global = {};
+     this.inFlight = {};
++    this._hasConnected = false;
+ 
+     let coreScripts = [
+       // `core`,
+@@ -66,9 +68,7 @@
+     this.registerService("dweb", "DwebService");
+     this.registerService("evm", "EvmService");
+ 
+-    this.sessionReady = new Promise((resolve) => {
+-      this._resolveSessionReady = resolve;
+-    });
++    this._resetSessionReady();
+ 
+     let externalapi = navigator.b2g?.externalapi;
+ 
+@@ -112,13 +112,34 @@
+     }
+   }
+ 
++  _resetSessionReady() {
++    this.sessionReady = new Promise((resolve) => {
++      this._resolveSessionReady = resolve;
++    });
++  }
++
+   onsessionconnected() {
+-    this.debug(`ApiDaemon session connected`);
+-    this._resolveSessionReady();
++    let reconnected = this._hasConnected;
++    this._hasConnected = true;
++    this.debug(`ApiDaemon session connected (reconnected=${reconnected})`);
++    if (this._resolveSessionReady) {
++      let resolve = this._resolveSessionReady;
++      this._resolveSessionReady = null;
++      resolve();
++    }
++    this.dispatchEvent(
++      new CustomEvent("session-connected", { detail: { reconnected } })
++    );
+   }
+ 
+   onsessiondisconnected() {
+     this.debug(`ApiDaemon session disconnected`);
++    this._resetSessionReady();
++    this.inFlight = {};
++    for (let service of Object.values(this.services)) {
++      service.instance = null;
++    }
++    this.dispatchEvent(new CustomEvent("session-disconnected"));
+   }
+ 
+   registerService(urlName, serviceName) {
+@@ -151,7 +172,8 @@
+       return this.inFlight[serviceName];
+     }
+ 
+-    this.inFlight[serviceName] = this.sessionReady.then(async () => {
++    let sessionReady = this.sessionReady;
++    let request = sessionReady.then(async () => {
+       // Fast path if we already have an instance available.
+       if (service.instance) {
+         return service.instance;
+@@ -166,19 +188,39 @@
+           );
+           service.loaded = true;
+         } catch (e) {
+-          console.error(`ApiDaemon failed to load ${url}`);
+-          return Promise.reject();
++          if (this.inFlight[serviceName] === request) {
++            delete this.inFlight[serviceName];
++          }
++          console.error(`ApiDaemon failed to load ${service.url}`);
++          return Promise.reject(e);
+         }
+       }
+ 
+       // Now get an instance from the session.
+-      service.instance = this.global[service.libName][serviceName].get(
+-        this.session
+-      );
++      let instance;
++      try {
++        instance = await this.global[service.libName][serviceName].get(
++          this.session
++        );
++      } catch (e) {
++        if (this.inFlight[serviceName] === request) {
++          delete this.inFlight[serviceName];
++        }
++        return Promise.reject(e);
++      }
++
++      // If the session disconnected while acquiring the service, retry on the
++      // new session instead of caching a stale instance.
++      if (this.sessionReady !== sessionReady) {
++        return this._getService(serviceName);
++      }
++
++      service.instance = instance;
+       return service.instance;
+     });
+ 
+-    return this.inFlight[serviceName];
++    this.inFlight[serviceName] = request;
++    return request;
+   }
+ 
+   getSettings() {
+--- a/apps/shared/js/content_manager.js
++++ b/apps/shared/js/content_manager.js
+@@ -4,24 +4,145 @@
+ const MEDIA_MIME_TYPE = "application/x-media+json";
+ const CONTACTS_MIME_TYPE = "application/x-contact+json";
+ 
++const _superuserState = new WeakMap();
++
++function getSuperuserState() {
++  if (typeof apiDaemon === "undefined" || !apiDaemon) {
++    return null;
++  }
++  let state = _superuserState.get(apiDaemon);
++  if (!state) {
++    state = { enabled: false, appliedSvc: null, inFlight: null, inFlightSvc: null };
++    _superuserState.set(apiDaemon, state);
++  }
++  return state;
++}
++
+ export class ContentManager extends EventTarget {
+   constructor() {
+     super();
+-    this.service = apiDaemon.getContentManager();
+ 
++    this.http_key = null;
++    this._hadHttpKey = false;
++    this.svc = null;
++    this.dweb = null;
++    this._isSuperuser = false;
++    this._initialized = false;
++
+     this.placesQuery = new Map();
+     this.placesUpdating = new Set();
+ 
+     this.topLevel = new Map();
++
++    if (
++      typeof apiDaemon !== "undefined" &&
++      typeof apiDaemon.addEventListener === "function"
++    ) {
++      this._onSessionDisconnected = () => {
++        this._handleSessionDisconnected();
++      };
++      this._onSessionConnected = (event) => {
++        if (event?.detail?.reconnected) {
++          this._handleSessionReconnected();
++        }
++      };
++      apiDaemon.addEventListener(
++        "session-disconnected",
++        this._onSessionDisconnected
++      );
++      apiDaemon.addEventListener(
++        "session-connected",
++        this._onSessionConnected
++      );
++    }
+   }
+ 
++  get service() {
++    return this._getService();
++  }
++
++  async _getService() {
++    let svc = await apiDaemon.getContentManager();
++    let state = getSuperuserState();
++    if (this._isSuperuser && state && !state.enabled) {
++      state.enabled = true;
++    }
++    if (state?.enabled && state.appliedSvc !== svc) {
++      await this._ensureSuperuser(svc, state);
++    }
++    return svc;
++  }
++
++  async _ensureSuperuser(svc, state) {
++    if (state.appliedSvc === svc) {
++      return;
++    }
++    if (state.inFlight && state.inFlightSvc === svc) {
++      return state.inFlight;
++    }
++    let promise = (async () => {
++      let dweb = await apiDaemon.getDwebService();
++      this.dweb = dweb;
++      let ucan = await dweb.requestSuperuser();
++      await svc.withUcan(ucan);
++      state.appliedSvc = svc;
++    })();
++    state.inFlight = promise;
++    state.inFlightSvc = svc;
++    try {
++      await promise;
++    } finally {
++      if (state.inFlight === promise) {
++        state.inFlight = null;
++        state.inFlightSvc = null;
++      }
++    }
++  }
++
++  _handleSessionDisconnected() {
++    if (this.http_key) {
++      this._hadHttpKey = true;
++    }
++    this.http_key = null;
++    this.svc = null;
++    this.dweb = null;
++    let state = getSuperuserState();
++    if (state) {
++      state.appliedSvc = null;
++      state.inFlight = null;
++      state.inFlightSvc = null;
++    }
++  }
++
++  async _handleSessionReconnected() {
++    if (this._isSuperuser) {
++      try {
++        await this.as_superuser();
++      } catch (e) {
++        this.error(`Failed to re-apply superuser UCAN after reconnect: ${e}`);
++      }
++    }
++    if (this._hadHttpKey) {
++      await this.ensureHttpKey();
++    }
++  }
++
+   // Configure the content manager to use a superuser UCAN. This requires the caller
+   // to have the 'dweb' permission in order for the `requestSuperuser()` call to succeed.
+   async as_superuser() {
+-    this.dweb = this.dweb || (await apiDaemon.getDwebService());
+-    let ucan = await this.dweb.requestSuperuser();
+-    let svc = await this.service;
+-    svc.withUcan(ucan);
++    this._isSuperuser = true;
++    let state = getSuperuserState();
++    if (state) {
++      state.enabled = true;
++    }
++    let svc = await apiDaemon.getContentManager();
++    if (state) {
++      await this._ensureSuperuser(svc, state);
++    } else {
++      this.dweb = this.dweb || (await apiDaemon.getDwebService());
++      let ucan = await this.dweb.requestSuperuser();
++      await svc.withUcan(ucan);
++    }
+   }
+ 
+   getOpenSearchManager(callback) {
+@@ -62,7 +183,11 @@
+   async ensureHttpKey(svc) {
+     try {
+       if (!this.http_key) {
++        svc = svc || (await this.service);
+         this.http_key = await svc.httpKey();
++        if (this.http_key) {
++          this._hadHttpKey = true;
++        }
+       }
+     } catch (e) {
+       console.error(`Failed to retrive http key: ${e}`);
+@@ -236,7 +361,7 @@
+       let meta = await svc.childByName(parent, name);
+       let blob = await svc.getVariant(meta.id, variant);
+       await this.ensureHttpKey(svc);
+-      return new ContentResource(svc, this.http_key, meta, blob, variant);
++      return new ContentResource(this, this.http_key, meta, blob, variant);
+     } catch (e) {
+       this.error(`childByName failed: ${JSON.stringify(e)}`);
+       return null;
+@@ -251,7 +376,7 @@
+       let meta = await svc.childByName(parent, name);
+       let json = await svc.getVariantJson(meta.id, variant);
+       await this.ensureHttpKey(svc);
+-      return new ContentResource(svc, this.http_key, meta, json, variant);
++      return new ContentResource(this, this.http_key, meta, json, variant);
+     } catch (e) {
+       this.error(`jsonChildByName failed: ${JSON.stringify(e)}`);
+       return null;
+@@ -284,7 +409,7 @@
+       ""
+     );
+     await this.ensureHttpKey(svc);
+-    let resource = new ContentResource(svc, this.http_key, meta, blob);
++    let resource = new ContentResource(this, this.http_key, meta, blob);
+     await resource.update(blob);
+     return resource;
+   }
+@@ -293,7 +418,7 @@
+     let svc = await this.service;
+     await this.ensureHttpKey(svc);
+     let meta = await svc.getMetadata(id);
+-    return new ContentResource(svc, this.http_key, meta);
++    return new ContentResource(this, this.http_key, meta);
+   }
+ 
+   isValidUrl(url) {
+@@ -591,7 +716,13 @@
+ class ContentResource {
+   constructor(service, http_key, meta, blob, variant) {
+     // console.log(`ContentResource::constructor http_key=${http_key}`);
+-    this._svc = service;
++    if (service instanceof ContentManager) {
++      this._manager = service;
++      this._svc = null;
++    } else {
++      this._manager = null;
++      this._svc = service;
++    }
+     this._meta = meta;
+     this._http_key = http_key;
+     this._variants = new Map();
+@@ -600,6 +731,16 @@
+     }
+   }
+ 
++  async _getService() {
++    if (this._manager) {
++      return this._manager.getService();
++    }
++    if (typeof apiDaemon !== "undefined" && apiDaemon?.getContentManager) {
++      return apiDaemon.getContentManager();
++    }
++    return this._svc;
++  }
++
+   log(msg) {
+     console.log(`ContentResource: ${msg}`);
+   }
+@@ -621,7 +762,8 @@
+   }
+ 
+   async update(blob, variant = "default") {
+-    await this._svc.updateVariant(this._meta.id, variant, blob);
++    let svc = await this._getService();
++    await svc.updateVariant(this._meta.id, variant, blob);
+     this._variants.set(variant, blob);
+   }
+ 
+@@ -649,29 +791,34 @@
+   }
+ 
+   async delete() {
+-    await this._svc.delete(this._meta.id);
++    let svc = await this._getService();
++    await svc.delete(this._meta.id);
+     this._variants.clear();
+     this._meta = null;
+   }
+ 
+   async observe(callback) {
+     try {
+-      await this._svc.addObserver(this._meta.id, callback);
++      let svc = await this._getService();
++      await svc.addObserver(this._meta.id, callback);
+     } catch (e) {
+       this.error(`Failed to add observer for ${this._meta.id}: ${e}`);
+     }
+   }
+ 
+   variantUrl(variant = "default") {
+-    return `http://127.0.0.1:${window.config.port}/cmgr/${this._http_key}/${this._meta.id}/${variant}`;
++    let httpKey = this._manager?.http_key || this._http_key;
++    return `http://127.0.0.1:${window.config.port}/cmgr/${httpKey}/${this._meta.id}/${variant}`;
+   }
+ 
+   async addTag(tag) {
+-    this._meta = await this._svc.addTag(this._meta.id, tag);
++    let svc = await this._getService();
++    this._meta = await svc.addTag(this._meta.id, tag);
+   }
+ 
+   async removeTag(tag) {
+-    this._meta = await this._svc.removeTag(this._meta.id, tag);
++    let svc = await this._getService();
++    this._meta = await svc.removeTag(this._meta.id, tag);
+   }
+ 
+   debug() {
+@@ -691,6 +838,7 @@
+     super();
+     this.container = null;
+     this.list = [];
++    this._boundOnChange = this.onchange.bind(this);
+     if (updatedCallback && typeof updatedCallback === "function") {
+       this.onupdated = updatedCallback;
+     }
+@@ -715,6 +863,14 @@
+       if (firstRun) {
+         await this.loadDefaults();
+       }
++    } else {
++      if (!this.svc) {
++        this.svc = await this.service;
++      }
++      if (!this._lib) {
++        this._lib = await this.lib();
++      }
++      await this.ensureHttpKey(this.svc);
+     }
+   }
+ 
+@@ -732,10 +888,25 @@
+     this.frozen = false;
+     await this.ready();
+ 
+-    await this.svc.addObserver(this.container, this.onchange.bind(this));
++    this._initialized = true;
++    await this.svc.addObserver(this.container, this._boundOnChange);
+     await this.update();
+   }
+ 
++  async _handleSessionReconnected() {
++    await super._handleSessionReconnected();
++    if (!this._initialized) {
++      return;
++    }
++    try {
++      await this.ready();
++      await this.svc.addObserver(this.container, this._boundOnChange);
++      await this.update();
++    } catch (e) {
++      this.error(`Failed to recover OpenSearchManager after reconnect: ${e}`);
++    }
++  }
++
+   hasEngine(url) {
+     return !!this.list.find((resource) => resource.meta.name == url);
+   }
+@@ -763,7 +934,9 @@
+       return;
+     }
+ 
+-    let cursor = await this.svc.childrenOf(this.container);
++    await this.ready();
++    let svc = this.svc;
++    let cursor = await svc.childrenOf(this.container);
+ 
+     let list = [];
+     let done = false;
+@@ -772,10 +945,10 @@
+         let children = await cursor.next();
+         for (let child of children) {
+           if (child.kind === this._lib.ResourceKind.LEAF) {
+-            let json = await this.svc.getVariantJson(child.id, "default");
++            let json = await svc.getVariantJson(child.id, "default");
+             list.push(
+               new ContentResource(
+-                this.svc,
++                this,
+                 this.http_key,
+                 child,
+                 json,
+@@ -815,7 +988,8 @@
+     }
+ 
+     // Store the new resource.
+-    let meta = await this.svc.createobj(
++    let svc = this.svc;
++    let meta = await svc.createobj(
+       {
+         parent: this.container,
+         name: url,
+@@ -827,7 +1001,7 @@
+         type: "application/json",
+       })
+     );
+-    let resource = new ContentResource(this.svc, this.http_key, meta);
++    let resource = new ContentResource(this, this.http_key, meta);
+ 
+     // Download the icon and store it as the 'icon' variant.
+     // If there are several icons, select the largest one.
+@@ -1003,6 +1177,7 @@
+     super();
+     this.container = null;
+     this.list = [];
++    this._boundOnChange = this.onchange.bind(this);
+     if (updatedCallback && typeof updatedCallback === "function") {
+       this.onupdated = updatedCallback;
+     }
+@@ -1023,10 +1198,14 @@
+   async ready() {
+     if (!this.container) {
+       this.container = await this.ensureTopLevelContainer("contacts");
++    }
++    if (!this.svc) {
+       this.svc = await this.service;
++    }
++    if (!this._lib) {
+       this._lib = await this.lib();
+-      await this.ensureHttpKey(this.svc);
+     }
++    await this.ensureHttpKey(this.svc);
+   }
+ 
+   async onchange(change) {
+@@ -1041,16 +1220,32 @@
+   }
+ 
+   async deleteContact(contact) {
++    await this.ready();
+     await this.svc.delete(contact.id);
+   }
+ 
+   async init() {
+     await this.ready();
+ 
+-    await this.svc.addObserver(this.container, this.onchange.bind(this));
++    this._initialized = true;
++    await this.svc.addObserver(this.container, this._boundOnChange);
+     await this.updateList();
+   }
+ 
++  async _handleSessionReconnected() {
++    await super._handleSessionReconnected();
++    if (!this._initialized) {
++      return;
++    }
++    try {
++      await this.ready();
++      await this.svc.addObserver(this.container, this._boundOnChange);
++      await this.updateList();
++    } catch (e) {
++      this.error(`Failed to recover ContactsManager after reconnect: ${e}`);
++    }
++  }
++
+   async contactWithDid(did) {
+     if (!this.list) {
+       await this.updateList();
+@@ -1064,7 +1259,9 @@
+ 
+   // Refresh the list of contacts.
+   async updateList() {
+-    let cursor = await this.svc.childrenOf(this.container);
++    await this.ready();
++    let svc = this.svc;
++    let cursor = await svc.childrenOf(this.container);
+ 
+     let list = [];
+     let done = false;
+@@ -1073,7 +1270,7 @@
+         let children = await cursor.next();
+         for (let child of children) {
+           if (child.kind === this._lib.ResourceKind.LEAF) {
+-            let blob = await this.svc.getVariant(child.id, "default");
++            let blob = await svc.getVariant(child.id, "default");
+             if (blob.type === CONTACTS_MIME_TYPE) {
+               let json = JSON.parse(await blob.text());
+               let contact = Contact.fromJson(json, child.id, child.tags);
+@@ -1114,7 +1311,8 @@
+ 
+     try {
+       // Store the new contact.
+-      let meta = await this.svc.createobj(
++      let svc = this.svc;
++      let meta = await svc.createobj(
+         {
+           parent: this.container,
+           name: contact.name,
+@@ -1126,7 +1324,7 @@
+           type: CONTACTS_MIME_TYPE,
+         })
+       );
+-      let resource = new ContentResource(this.svc, this.http_key, meta);
++      let resource = new ContentResource(this, this.http_key, meta);
+       if (contact.photo) {
+         // this.log(`Adding photo: ${contact.photo}`);
+         await resource.update(contact.photo, "photo");
+@@ -1141,7 +1339,7 @@
+   async update(id, contact) {
+     await this.ready();
+ 
+-    let resource = new ContentResource(this.svc, this.http_key, { id });
++    let resource = new ContentResource(this, this.http_key, { id });
+     await resource.update(
+       new Blob([JSON.stringify(contact.asDefaultVariant())], {
+         type: CONTACTS_MIME_TYPE,
+@@ -1168,6 +1366,7 @@
+     this.containerName = containerName;
+     this.variants = variants;
+     this.container = null;
++    this._boundOnChange = this.onchange.bind(this);
+   }
+ 
+   log(msg) {
+@@ -1181,10 +1380,14 @@
+   async ready() {
+     if (!this.container) {
+       this.container = await this.ensureTopLevelContainer(this.containerName);
++    }
++    if (!this.svc) {
+       this.svc = await this.service;
++    }
++    if (!this._lib) {
+       this._lib = await this.lib();
+-      await this.ensureHttpKey(this.svc);
+     }
++    await this.ensureHttpKey(this.svc);
+   }
+ 
+   onchange(change) {
+@@ -1202,13 +1405,30 @@
+   async init() {
+     await this.ready();
+ 
+-    await this.svc.addObserver(this.container, this.onchange.bind(this));
++    this._initialized = true;
++    await this.svc.addObserver(this.container, this._boundOnChange);
+     await this.updateList();
+   }
+ 
++  async _handleSessionReconnected() {
++    await super._handleSessionReconnected();
++    if (!this._initialized) {
++      return;
++    }
++    try {
++      await this.ready();
++      await this.svc.addObserver(this.container, this._boundOnChange);
++      await this.updateList();
++    } catch (e) {
++      this.error(`Failed to recover ContainerManager after reconnect: ${e}`);
++    }
++  }
++
+   // Refresh the list of children.
+   async updateList() {
+-    let cursor = await this.svc.childrenOf(this.container);
++    await this.ready();
++    let svc = this.svc;
++    let cursor = await svc.childrenOf(this.container);
+ 
+     let list = [];
+     let done = false;
+@@ -1217,9 +1437,9 @@
+         let children = await cursor.next();
+         for (let child of children) {
+           if (child.kind === this._lib.ResourceKind.LEAF) {
+-            let blob = await this.svc.getVariant(child.id, "default");
++            let blob = await svc.getVariant(child.id, "default");
+             let resource = new ContentResource(
+-              this.svc,
++              this,
+               this.http_key,
+               child,
+               blob,
+@@ -1227,7 +1447,7 @@
+             );
+             for (let variant of this.variants) {
+               try {
+-                let blob = await this.svc.getVariant(child.id, variant);
++                let blob = await svc.getVariant(child.id, variant);
+                 resource.update(blob, variant);
+               } catch (e) {
+                 // no such variant: ignore error.
+--- a/apps/contacts/js/main.js
++++ b/apps/contacts/js/main.js
+@@ -69,6 +69,8 @@
+     this.sessions = new Map(); // Maps sessionId to session
+ 
+     this.watchers = new Map(); // Maps DID to [ContactInfo]
++    this.dweb = null;
++    this._initialized = false;
+   }
+ 
+   peerKey(peer) {
+@@ -79,8 +81,10 @@
+     console.log(`PeerWatcher: ${msg}`);
+   }
+ 
+-  async init() {
++  async _connectDweb() {
+     this.dweb = await apiDaemon.getDwebService();
++    this.peers.clear();
++    this.sessions.clear();
+     let peers = await this.dweb.knownPeers();
+     peers.forEach((peer) => {
+       this.peers.set(this.peerKey(peer), peer);
+@@ -106,6 +110,33 @@
+       this.dweb.SESSIONREMOVED_EVENT,
+       this.onSessionRemoved.bind(this)
+     );
++
++    for (let did of this.watchers.keys()) {
++      this.updateContactsFor(did);
++    }
++  }
++
++  async init() {
++    if (
++      typeof apiDaemon !== "undefined" &&
++      typeof apiDaemon.addEventListener === "function"
++    ) {
++      apiDaemon.addEventListener("session-disconnected", () => {
++        this.dweb = null;
++      });
++      apiDaemon.addEventListener("session-connected", async (event) => {
++        if (event?.detail?.reconnected && this._initialized) {
++          try {
++            await this._connectDweb();
++          } catch (e) {
++            this.log(`Failed to reconnect dweb service: ${e}`);
++          }
++        }
++      });
++    }
++
++    await this._connectDweb();
++    this._initialized = true;
+ 
+     let appHandler = this.updatePeerApps.bind(this);
+     window.appsManager.addEventListener("app-installed", appHandler);
+@@ -405,9 +436,10 @@
+   console.log(`Contacts: ${msg}`);
+ }
+ 
+-async function sendToPeer(dweb, sessionId, toShare) {
++async function sendToPeer(sessionId, toShare) {
+   log(`sendToPeer, session id=${sessionId}`);
+   try {
++    let dweb = await apiDaemon.getDwebService();
+     let session = await dweb.getSession(sessionId);
+ 
+     let params = {
+@@ -434,7 +466,7 @@
+ 
+     let menu = document.getElementById("peers");
+     menu.addEventListener("sl-select", (event) => {
+-      sendToPeer(dweb, event.detail.item.dataset.sessionId, params);
++      sendToPeer(event.detail.item.dataset.sessionId, params);
+     });
+     document.getElementById("peers-section").classList.add("open");
+     menu.innerHTML = "";

@@ -74,6 +74,44 @@ while IFS= read -r manifest; do
     done < "$manifest"
 done < <(find "$ARTIFACTS_IN" -type f \( -name "gecko-sha256.txt" -o -name "daemon-sha256.txt" \) | sort)
 
+echo "==== verify/patch b2g/omni.ja with Phase A1 Gecko patch ($GECKO_PATCH_12) ===="
+B2G_TAR="$SERVE_DIR/b2g-123.0.en-US.linux-x86_64.tar.bz2"
+OMNI_CHECK_DIR="$ROOT/work/b2g-omni-check"
+rm -rf "$OMNI_CHECK_DIR"
+mkdir -p "$OMNI_CHECK_DIR"
+tar -xjf "$B2G_TAR" -C "$OMNI_CHECK_DIR" b2g/omni.ja
+OMNI_STATUS=$(python3 "$ROOT/scripts/patch-omni-ja.py" \
+    --omni "$OMNI_CHECK_DIR/b2g/omni.ja" \
+    --patch "$ROOT/$GECKO_PATCH_12" \
+    --expected-patch-sha256 "$GECKO_PATCH_12_SHA256" \
+    --expected-after-sha256 "$GECKO_CONTENT_PERMISSION_PATCHED_SHA256" \
+    --metadata-out "$ROOT/output/omni-ja-patch.json" \
+    --check-only | python3 -c 'import json, sys; print(json.load(sys.stdin)["status"])')
+rm -rf "$OMNI_CHECK_DIR"
+
+if [ "$OMNI_STATUS" = "already_patched" ]; then
+    echo "b2g/omni.ja already contains patched ContentPermissionPrompt.sys.mjs ($GECKO_CONTENT_PERMISSION_PATCHED_SHA256); no repack needed."
+elif [ "$OMNI_STATUS" = "patched" ]; then
+    echo "Repacking reused Gecko tarball with patched b2g/omni.ja..."
+    B2G_REPACK_DIR="$ROOT/work/b2g-repack"
+    rm -rf "$B2G_REPACK_DIR"
+    mkdir -p "$B2G_REPACK_DIR"
+    tar -xjf "$B2G_TAR" -C "$B2G_REPACK_DIR"
+    python3 "$ROOT/scripts/patch-omni-ja.py" \
+        --omni "$B2G_REPACK_DIR/b2g/omni.ja" \
+        --patch "$ROOT/$GECKO_PATCH_12" \
+        --expected-patch-sha256 "$GECKO_PATCH_12_SHA256" \
+        --expected-after-sha256 "$GECKO_CONTENT_PERMISSION_PATCHED_SHA256" \
+        --metadata-out "$ROOT/output/omni-ja-patch.json"
+    rm -f "$B2G_TAR"
+    tar -cjf "$B2G_TAR" -C "$B2G_REPACK_DIR" b2g
+    rm -rf "$B2G_REPACK_DIR"
+    echo "Repacked $B2G_TAR (sha256=$(sha256sum "$B2G_TAR" | awk '{print $1}'))"
+else
+    echo "ERROR: unexpected omni.ja patch status: $OMNI_STATUS" >&2
+    exit 1
+fi
+
 echo "==== normalized artifacts ready ===="
 ls -la "$SERVE_DIR"
 
@@ -128,6 +166,27 @@ git apply --check "$PATCH_FILE" || {
 }
 git apply "$PATCH_FILE"
 echo "Desktop patch applied cleanly"
+
+echo "==== verify & apply Phase A1 Nutria reconnect patch ($NUTRIA_PATCH_11) ===="
+NUTRIA_A1_PATCH="$ROOT/$NUTRIA_PATCH_11"
+[ -f "$NUTRIA_A1_PATCH" ] || { echo "ERROR: missing Nutria patch $NUTRIA_A1_PATCH" >&2; exit 1; }
+ACTUAL_NUTRIA_PATCH_SHA=$(sha256sum "$NUTRIA_A1_PATCH" | awk '{print $1}')
+if [ "$ACTUAL_NUTRIA_PATCH_SHA" != "$NUTRIA_PATCH_11_SHA256" ]; then
+    echo "ERROR: Nutria patch SHA-256 mismatch (expected=$NUTRIA_PATCH_11_SHA256 actual=$ACTUAL_NUTRIA_PATCH_SHA)" >&2
+    exit 1
+fi
+git apply --check "$NUTRIA_A1_PATCH" || {
+    echo "ERROR: $NUTRIA_PATCH_11 does not apply cleanly to nutria @ $NUTRIA_COMMIT" >&2
+    exit 1
+}
+git apply "$NUTRIA_A1_PATCH"
+PATCHED_API_DAEMON_JS_SHA=$(sha256sum apps/shared/js/api_daemon.js | awk '{print $1}')
+PATCHED_CONTENT_MGR_JS_SHA=$(sha256sum apps/shared/js/content_manager.js | awk '{print $1}')
+PATCHED_CONTACTS_MAIN_JS_SHA=$(sha256sum apps/contacts/js/main.js | awk '{print $1}')
+echo "Phase A1 Nutria patch applied cleanly ($ACTUAL_NUTRIA_PATCH_SHA)"
+echo "  apps/shared/js/api_daemon.js:      $PATCHED_API_DAEMON_JS_SHA"
+echo "  apps/shared/js/content_manager.js: $PATCHED_CONTENT_MGR_JS_SHA"
+echo "  apps/contacts/js/main.js:          $PATCHED_CONTACTS_MAIN_JS_SHA"
 
 echo "==== write loopback prebuilts override ===="
 cat > prebuilts-ci.json <<EOF
@@ -186,5 +245,63 @@ head -40 "$ROOT/work/deb-contents.txt"
 (cd "$ROOT/output" && sha256sum "$DEB_NAME" > deb-sha256.txt)
 cat "$ROOT/output/deb-sha256.txt"
 
-echo "==== Stage 1 complete (ISO and plymouth boot-theme intentionally omitted) ===="
+echo "==== verify Phase A1 payloads inside packaged .deb ===="
+DEB_VERIFY_DIR="$ROOT/work/deb-verify"
+rm -rf "$DEB_VERIFY_DIR"
+mkdir -p "$DEB_VERIFY_DIR"
+dpkg-deb -x "$ROOT/output/$DEB_NAME" "$DEB_VERIFY_DIR"
+
+# 1. Verify patched api-daemon session.js inside .deb
+ACTUAL_SESSION_JS_SHA=$(gzip -dc "$DEB_VERIFY_DIR/opt/capyloon/api-daemon/http_root/api/v1/shared/session.js.gz" | sha256sum | awk '{print $1}')
+[ "$ACTUAL_SESSION_JS_SHA" = "$API_DAEMON_SESSION_JS_PATCHED_SHA256" ] || {
+    echo "ERROR: .deb session.js SHA-256 mismatch (expected=$API_DAEMON_SESSION_JS_PATCHED_SHA256 actual=$ACTUAL_SESSION_JS_SHA)" >&2
+    exit 1
+}
+echo "  OK .deb session.js ($ACTUAL_SESSION_JS_SHA)"
+
+# 2. Verify patched Nutria shared/application.zip and contacts/application.zip inside .deb
+python3 -c '
+import hashlib, sys, zipfile
+verify_dir, exp_api, exp_cm, exp_contacts = sys.argv[1:5]
+with zipfile.ZipFile(f"{verify_dir}/opt/capyloon/webapps/shared/application.zip") as z:
+    got_api = hashlib.sha256(z.read("js/api_daemon.js")).hexdigest()
+    got_cm = hashlib.sha256(z.read("js/content_manager.js")).hexdigest()
+assert got_api == exp_api, f"shared api_daemon.js mismatch: {got_api} != {exp_api}"
+assert got_cm == exp_cm, f"shared content_manager.js mismatch: {got_cm} != {exp_cm}"
+with zipfile.ZipFile(f"{verify_dir}/opt/capyloon/webapps/contacts/application.zip") as z:
+    got_contacts = hashlib.sha256(z.read("js/main.js")).hexdigest()
+assert got_contacts == exp_contacts, f"contacts main.js mismatch: {got_contacts} != {exp_contacts}"
+print(f"  OK .deb shared/application.zip (api_daemon.js={got_api[:12]}, content_manager.js={got_cm[:12]})")
+print(f"  OK .deb contacts/application.zip (main.js={got_contacts[:12]})")
+' "$DEB_VERIFY_DIR" "$PATCHED_API_DAEMON_JS_SHA" "$PATCHED_CONTENT_MGR_JS_SHA" "$PATCHED_CONTACTS_MAIN_JS_SHA"
+
+# 3. Verify patched Gecko ContentPermissionPrompt.sys.mjs inside .deb b2g/omni.ja
+DEB_OMNI_STATUS=$(python3 "$ROOT/scripts/patch-omni-ja.py" \
+    --omni "$DEB_VERIFY_DIR/opt/capyloon/b2g/omni.ja" \
+    --patch "$ROOT/$GECKO_PATCH_12" \
+    --expected-patch-sha256 "$GECKO_PATCH_12_SHA256" \
+    --expected-after-sha256 "$GECKO_CONTENT_PERMISSION_PATCHED_SHA256" \
+    --check-only | python3 -c 'import json, sys; print(json.load(sys.stdin)["status"])')
+[ "$DEB_OMNI_STATUS" = "already_patched" ] || {
+    echo "ERROR: .deb b2g/omni.ja is not patched (status=$DEB_OMNI_STATUS)" >&2
+    exit 1
+}
+echo "  OK .deb b2g/omni.ja ContentPermissionPrompt.sys.mjs ($GECKO_CONTENT_PERMISSION_PATCHED_SHA256)"
+rm -rf "$DEB_VERIFY_DIR"
+
+{
+    printf 'phase-a1-reliability\n'
+    printf 'api-daemon-patch-43fe4642 %s %s\n' "$API_DAEMON_PATCH_43FE4642" "$API_DAEMON_PATCH_43FE4642_SHA256"
+    printf 'api-daemon-patch-bc28ea51 %s %s\n' "$API_DAEMON_PATCH_BC28EA51" "$API_DAEMON_PATCH_BC28EA51_SHA256"
+    printf 'api-daemon-session.js %s\n' "$ACTUAL_SESSION_JS_SHA"
+    printf 'nutria-patch-11 %s %s\n' "$NUTRIA_PATCH_11" "$ACTUAL_NUTRIA_PATCH_SHA"
+    printf 'nutria-api_daemon.js %s\n' "$PATCHED_API_DAEMON_JS_SHA"
+    printf 'nutria-content_manager.js %s\n' "$PATCHED_CONTENT_MGR_JS_SHA"
+    printf 'nutria-contacts-main.js %s\n' "$PATCHED_CONTACTS_MAIN_JS_SHA"
+    printf 'gecko-patch-12 %s %s\n' "$GECKO_PATCH_12" "$GECKO_PATCH_12_SHA256"
+    printf 'gecko-ContentPermissionPrompt.sys.mjs %s\n' "$GECKO_CONTENT_PERMISSION_PATCHED_SHA256"
+} > "$ROOT/output/phase-a1-patches.txt"
+cat "$ROOT/output/phase-a1-patches.txt"
+
+echo "==== Phase A1 packaging complete (ISO and plymouth boot-theme intentionally omitted) ===="
 ls -la "$ROOT/output"

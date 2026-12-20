@@ -23,6 +23,31 @@ ACTUAL_GECKO=$(git rev-parse HEAD)
     exit 1
 }
 
+echo "==== verify & apply Phase A1 Gecko patch (12-gecko-content-permission-session.patch) ===="
+GECKO_PATCH_PATH="$ROOT/$GECKO_PATCH_12"
+[ -f "$GECKO_PATCH_PATH" ] || { echo "ERROR: missing Gecko patch $GECKO_PATCH_PATH" >&2; exit 1; }
+ACTUAL_GECKO_PATCH_SHA=$(sha256sum "$GECKO_PATCH_PATH" | awk '{print $1}')
+if [ "$ACTUAL_GECKO_PATCH_SHA" != "$GECKO_PATCH_12_SHA256" ]; then
+    echo "ERROR: Gecko patch SHA-256 mismatch (expected=$GECKO_PATCH_12_SHA256 actual=$ACTUAL_GECKO_PATCH_SHA)" >&2
+    exit 1
+fi
+git apply --check "$GECKO_PATCH_PATH" || {
+    echo "ERROR: $GECKO_PATCH_12 does not apply cleanly to gecko-b2g @ $GECKO_COMMIT" >&2
+    exit 1
+}
+git apply "$GECKO_PATCH_PATH"
+CPP_SHA=$(sha256sum b2g/components/ContentPermissionPrompt.sys.mjs | awk '{print $1}')
+if [ "$CPP_SHA" != "$GECKO_CONTENT_PERMISSION_PATCHED_SHA256" ]; then
+    echo "ERROR: patched ContentPermissionPrompt.sys.mjs SHA-256 mismatch (expected=$GECKO_CONTENT_PERMISSION_PATCHED_SHA256 actual=$CPP_SHA)" >&2
+    exit 1
+fi
+{
+    printf 'gecko-b2g %s\n' "$ACTUAL_GECKO"
+    printf 'patch %s %s\n' "$GECKO_PATCH_12" "$ACTUAL_GECKO_PATCH_SHA"
+    printf 'ContentPermissionPrompt.sys.mjs %s\n' "$CPP_SHA"
+} > "$ROOT/output/gecko-patches.txt"
+cat "$ROOT/output/gecko-patches.txt"
+
 echo "==== install system build prerequisites ===="
 sudo apt-get update -qq
 sudo apt-get install -y -qq \
