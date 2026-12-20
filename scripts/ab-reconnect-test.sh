@@ -49,7 +49,7 @@ run_arm() {
     chmod 700 "$run_home/run"
 
     echo "============================================================"
-    echo "==== Stage 4 A/B Arm: ${arm} ($(basename "$deb_path")) ===="
+    echo "==== Phase A1 A/B Arm: ${arm} ($(basename "$deb_path")) ===="
     echo "============================================================"
 
     # Clean unpack into /opt/capyloon with zero cross-arm contamination
@@ -88,7 +88,9 @@ if arm == "baseline":
 elif arm == "patched":
     assert r["status"] == "already_patched", f"patched omni.ja missing patch 12: {r}"
     assert r["entry_before_sha256"] == patched_sha, f"patched omni.ja sha mismatch: {r}"
-print(f"[{arm}] b2g/omni.ja ContentPermissionPrompt check OK (status={r[\"status\"]}, sha={r[\"entry_before_sha256\"][:12]})")
+st = r["status"]
+sha12 = r["entry_before_sha256"][:12]
+print(f"[{arm}] b2g/omni.ja ContentPermissionPrompt check OK (status={st}, sha={sha12})")
 ' "$arm" "$arm_dir/omni-ja-check.json" "$GECKO_CONTENT_PERMISSION_UNPATCHED_SHA256" "$GECKO_CONTENT_PERMISSION_PATCHED_SHA256"
 
     node "$ROOT/scripts/verify-session-js.mjs" "$run_home/shared-js" | tee "$arm_dir/session-js-check.json"
