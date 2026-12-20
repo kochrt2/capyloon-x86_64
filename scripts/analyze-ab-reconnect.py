@@ -189,6 +189,12 @@ def analyze_arm(arm_dir: pathlib.Path) -> dict:
         if omni_check_path.exists()
         else None
     )
+    sandbox_check_path = arm_dir / "sandbox-check.json"
+    sandbox_check = (
+        json.loads(sandbox_check_path.read_text(encoding="utf-8"))
+        if sandbox_check_path.exists()
+        else None
+    )
     gecko_analysis = parse_gecko_log(arm_dir / "gecko.log", meta["timestamps_ms"])
     daemon2 = parse_daemon_phase2(arm_dir / "api-daemon-phase2.log")
     return {
@@ -200,6 +206,7 @@ def analyze_arm(arm_dir: pathlib.Path) -> dict:
         "outage_duration_ms": meta["timestamps_ms"]["outage_end_ms"] - meta["timestamps_ms"]["outage_start_ms"],
         "session_js_unit_check": session_check,
         "omni_ja_check": omni_check,
+        "sandbox_check": sandbox_check,
         "gecko_live_observation": gecko_analysis,
         "api_daemon_phase2": daemon2,
     }
@@ -256,9 +263,36 @@ def assert_phase_a1(report: dict) -> None:
     print("All Phase A1 A/B assertions PASSED!")
 
 
+def assert_phase_a2(report: dict) -> None:
+    assert_phase_a1(report)
+    p_sb = report["patched"].get("sandbox_check")
+    errors: list[str] = []
+    if not p_sb:
+        errors.append("patched arm missing sandbox-check.json")
+    else:
+        if not p_sb.get("enforced_ok"):
+            errors.append(f"patched sandbox_check not enforced_ok: {p_sb.get('failures')}")
+        if not p_sb.get("libmozsandbox_present"):
+            errors.append("patched arm missing libmozsandbox.so")
+        if p_sb.get("moz_disable_content_sandbox_env_found"):
+            errors.append("MOZ_DISABLE_CONTENT_SANDBOX was set in patched arm")
+        s = p_sb.get("summary", {})
+        if not s.get("all_content_seccomp_2"):
+            errors.append(f"patched content processes not all Seccomp: 2 ({s.get('content_seccomp_modes')})")
+        if s.get("violation_count", 0) != 0:
+            errors.append(f"patched arm had {s.get('violation_count')} sandbox violations")
+    if errors:
+        print("Phase A2 sandbox assertions FAILED:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        sys.exit(1)
+    print("All Phase A2 sandbox + Phase A1 reliability assertions PASSED!")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--assert-phase-a1", action="store_true", help="Fail non-zero if Phase A1 criteria are not met")
+    parser.add_argument("--assert-phase-a2", action="store_true", help="Fail non-zero if Phase A1 + Phase A2 sandbox criteria are not met")
     parser.add_argument("baseline_dir", type=pathlib.Path)
     parser.add_argument("patched_dir", type=pathlib.Path)
     parser.add_argument("out_json", type=pathlib.Path)
@@ -266,9 +300,11 @@ def main() -> int:
 
     baseline = analyze_arm(args.baseline_dir)
     patched = analyze_arm(args.patched_dir)
+    b_sb = (baseline.get("sandbox_check") or {}).get("summary", {})
+    p_sb = (patched.get("sandbox_check") or {}).get("summary", {})
 
     report = {
-        "comparison": "Phase A1 reliability fixes (api-daemon 43fe4642+bc28ea51 + Nutria patch 11 + Gecko patch 12) vs unpatched baseline",
+        "comparison": "Phase A2 sandboxed + Phase A1 reliability fixes (Gecko --enable-sandbox + patch 12 + api-daemon 43fe4642+bc28ea51 + Nutria patch 11) vs unpatched unsandboxed baseline",
         "baseline": baseline,
         "patched": patched,
         "highlights": {
@@ -283,6 +319,14 @@ def main() -> int:
             "patched_unregister_on_disconnect": patched["session_js_unit_check"]["unregister_called_on_disconnect"],
             "baseline_omni_ja_patched": (baseline.get("omni_ja_check") or {}).get("status") == "already_patched",
             "patched_omni_ja_patched": (patched.get("omni_ja_check") or {}).get("status") == "already_patched",
+            "baseline_content_seccomp_enforced": bool(b_sb.get("all_content_seccomp_2", False)),
+            "baseline_content_seccomp_modes": b_sb.get("content_seccomp_modes", []),
+            "patched_content_seccomp_enforced": bool(p_sb.get("all_content_seccomp_2", False)),
+            "patched_content_process_count": p_sb.get("content_count"),
+            "patched_content_seccomp_modes": p_sb.get("content_seccomp_modes", []),
+            "patched_content_no_new_privs": p_sb.get("content_no_new_privs", []),
+            "patched_daemon_socket_broker_allowed": p_sb.get("daemon_socket_broker_allowed"),
+            "patched_sandbox_violations": p_sb.get("violation_count"),
             "patched_content_permission_prompt_errors": len(
                 patched["gecko_live_observation"]["content_permission_prompt_errors"]
             ),
@@ -307,7 +351,9 @@ def main() -> int:
 
     args.out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report["highlights"], indent=2))
-    if args.assert_phase_a1:
+    if args.assert_phase_a2:
+        assert_phase_a2(report)
+    elif args.assert_phase_a1:
         assert_phase_a1(report)
     return 0
 

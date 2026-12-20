@@ -287,10 +287,18 @@ DEB_OMNI_STATUS=$(python3 "$ROOT/scripts/patch-omni-ja.py" \
     exit 1
 }
 echo "  OK .deb b2g/omni.ja ContentPermissionPrompt.sys.mjs ($GECKO_CONTENT_PERMISSION_PATCHED_SHA256)"
+
+# 4. Verify Phase A2 Gecko content sandbox library is present inside .deb
+[ -f "$DEB_VERIFY_DIR/opt/capyloon/b2g/libmozsandbox.so" ] || {
+    echo "ERROR: .deb missing /opt/capyloon/b2g/libmozsandbox.so (Phase A2 sandbox build required)" >&2
+    exit 1
+}
+LIBMOZSANDBOX_SHA=$(sha256sum "$DEB_VERIFY_DIR/opt/capyloon/b2g/libmozsandbox.so" | awk '{print $1}')
+echo "  OK .deb b2g/libmozsandbox.so ($LIBMOZSANDBOX_SHA)"
 rm -rf "$DEB_VERIFY_DIR"
 
 {
-    printf 'phase-a1-reliability\n'
+    printf 'phase-a2-security\n'
     printf 'api-daemon-patch-43fe4642 %s %s\n' "$API_DAEMON_PATCH_43FE4642" "$API_DAEMON_PATCH_43FE4642_SHA256"
     printf 'api-daemon-patch-bc28ea51 %s %s\n' "$API_DAEMON_PATCH_BC28EA51" "$API_DAEMON_PATCH_BC28EA51_SHA256"
     printf 'api-daemon-session.js %s\n' "$ACTUAL_SESSION_JS_SHA"
@@ -300,8 +308,10 @@ rm -rf "$DEB_VERIFY_DIR"
     printf 'nutria-contacts-main.js %s\n' "$PATCHED_CONTACTS_MAIN_JS_SHA"
     printf 'gecko-patch-12 %s %s\n' "$GECKO_PATCH_12" "$GECKO_PATCH_12_SHA256"
     printf 'gecko-ContentPermissionPrompt.sys.mjs %s\n' "$GECKO_CONTENT_PERMISSION_PATCHED_SHA256"
+    printf 'gecko-libmozsandbox.so %s\n' "$LIBMOZSANDBOX_SHA"
 } > "$ROOT/output/phase-a1-patches.txt"
-cat "$ROOT/output/phase-a1-patches.txt"
+cp "$ROOT/output/phase-a1-patches.txt" "$ROOT/output/phase-a2-security-manifest.txt"
+cat "$ROOT/output/phase-a2-security-manifest.txt"
 
 echo "==== Phase A1 packaging complete (ISO and plymouth boot-theme intentionally omitted) ===="
 ls -la "$ROOT/output"

@@ -185,7 +185,7 @@ export GDK_BACKEND=x11
 export LIBGL_ALWAYS_SOFTWARE=1
 export GALLIUM_DRIVER=llvmpipe
 export MOZ_ACCELERATED=0
-export MOZ_DISABLE_CONTENT_SANDBOX=1
+unset MOZ_DISABLE_CONTENT_SANDBOX
 export MOZ_CRASHREPORTER_DISABLE=1
 export RUST_LOG=info
 
@@ -480,10 +480,23 @@ sys.exit(1)
     import -window root "$ARM_DIR/contacts-after-restart-add-attempt.png"
     cp "$ARM_DIR/contacts-after-restart-add-attempt.png" "$ARM_DIR/contacts-after-restart-live.png"
     echo "[${ARM}] Bob AfterRestart live save observed (count=2, no reload): ${LIVE_SAVED}"
+    echo "[${ARM}] Verifying Phase A2 Linux content sandboxing on live homescreen+contacts processes..."
+    python3 "$ROOT/scripts/verify-sandbox.py" \
+        --b2g-pid "$B2G_PID" \
+        --gecko-log "$ARM_DIR/gecko.log" \
+        --out "$ARM_DIR/sandbox-check.json" \
+        --min-content-procs 2 \
+        --require-enforced
 else
     # Wait 8s on baseline arm to observe stale-handle failure
     sleep 8.0
     import -window root "$ARM_DIR/contacts-after-restart-add-attempt.png"
+    echo "[${ARM}] Recording baseline (unsandboxed) /proc sandbox telemetry for A/B comparison..."
+    python3 "$ROOT/scripts/verify-sandbox.py" \
+        --b2g-pid "$B2G_PID" \
+        --gecko-log "$ARM_DIR/gecko.log" \
+        --out "$ARM_DIR/sandbox-check.json" \
+        --min-content-procs 1
 fi
 
 echo "[${ARM}] Reloading Contacts (Ctrl+r) to test fresh ApiDaemon recovery..."
@@ -553,9 +566,9 @@ DRIVER_EOF
 run_arm "baseline" "$BASELINE_DEB"
 run_arm "patched" "$PATCHED_DEB"
 
-echo "==== Generating Phase A1 A/B comparison summary & enforcing assertions ===="
+echo "==== Generating Phase A2 A/B comparison summary & enforcing assertions ===="
 python3 "$ROOT/scripts/analyze-ab-reconnect.py" \
-    --assert-phase-a1 \
+    --assert-phase-a2 \
     "$OUT_DIR/baseline" "$OUT_DIR/patched" "$OUT_DIR/ab-summary.json"
 diff -u "$OUT_DIR/baseline/session.js" "$OUT_DIR/patched/session.js" > "$OUT_DIR/session.js.diff" || true
 cat "$OUT_DIR/session.js.diff"

@@ -95,8 +95,8 @@ ac_add_options MOZ_TELEMETRY_REPORTING=
 # Pretend to be an official build to be in a release configuration.
 export MOZILLA_OFFICIAL=1
 
-# Gecko sandboxing is disabled upstream for b2g; keep it that way.
-ac_add_options --disable-sandbox
+# Phase A2: Re-enable Gecko content sandboxing on Linux desktop.
+ac_add_options --enable-sandbox
 
 mk_add_options AUTOCLOBBER=1
 
@@ -139,6 +139,12 @@ if [ -z "$TARBALL" ]; then
     exit 1
 fi
 cp -v "$TARBALL" "$ROOT/output/b2g-123.0.en-US.linux-x86_64.tar.bz2"
+echo "==== verify libmozsandbox.so is packaged in Gecko tarball (Phase A2) ===="
+tar -tjf "$ROOT/output/b2g-123.0.en-US.linux-x86_64.tar.bz2" | grep -E '^b2g/libmozsandbox\.so$' || {
+    echo "ERROR: b2g/libmozsandbox.so missing from packaged Gecko tarball (--enable-sandbox failed to package)" >&2
+    exit 1
+}
+printf 'libmozsandbox.so present\n' >> "$ROOT/output/gecko-patches.txt"
 ls -la "$ROOT/output"
 
 echo "==== disk after build ===="

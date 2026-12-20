@@ -60,6 +60,7 @@ sudo dpkg-deb -x "$DEB_PATH" /
 for req in \
     /opt/capyloon/start.sh \
     /opt/capyloon/b2g/b2g \
+    /opt/capyloon/b2g/libmozsandbox.so \
     /opt/capyloon/api-daemon/api-daemon \
     /opt/capyloon/api-daemon/appscmd \
     /opt/capyloon/b2ghald/b2ghald \
@@ -189,7 +190,7 @@ export GDK_BACKEND=x11
 export LIBGL_ALWAYS_SOFTWARE=1
 export GALLIUM_DRIVER=llvmpipe
 export MOZ_ACCELERATED=0
-export MOZ_DISABLE_CONTENT_SANDBOX=1
+unset MOZ_DISABLE_CONTENT_SANDBOX
 export MOZ_CRASHREPORTER_DISABLE=1
 export RUST_LOG=info
 
@@ -453,6 +454,14 @@ echo "[run-${RUN_IDX}] After-click frame verified (log_marker=${AFTER_LOG_SEEN})
 
 rm -f "$RUN_DIR/probe-before.png" "$RUN_DIR/probe-after.png"
 
+echo "[run-${RUN_IDX}] Verifying Phase A2 Linux content sandboxing (Seccomp: 2, NoNewPrivs: 1)..."
+python3 "$ROOT/scripts/verify-sandbox.py" \
+    --b2g-pid "$B2G_PID" \
+    --gecko-log "$RUN_DIR/gecko.log" \
+    --out "$RUN_DIR/sandbox-check.json" \
+    --min-content-procs 2 \
+    --require-enforced
+
 if grep -iE "ContentPermissionPrompt.*(Error|Exception|SyntaxError|ReferenceError|TypeError)" "$RUN_DIR/gecko.log" >/dev/null 2>&1; then
     echo "ERROR: ContentPermissionPrompt JS/load error detected in gecko.log" >&2
     grep -iE "ContentPermissionPrompt" "$RUN_DIR/gecko.log" >&2 || true
@@ -461,6 +470,7 @@ fi
 
 python3 -c '
 import json, sys
+sandbox = json.load(open(sys.argv[9]))
 out = {
     "run": int(sys.argv[1]),
     "status": "passed",
@@ -470,11 +480,13 @@ out = {
     "shell": json.loads(sys.argv[5]),
     "before_click": json.loads(sys.argv[6]),
     "after_click": json.loads(sys.argv[7]),
+    "sandbox": sandbox["summary"],
 }
 with open(sys.argv[8], "w", encoding="utf-8") as f:
     json.dump(out, f, indent=2)
 ' "$RUN_IDX" "$SMOKE_APP_URL" "$BEFORE_LOG_SEEN" "$AFTER_LOG_SEEN" \
-  "$SHELL_METRICS" "$BEFORE_METRICS" "$AFTER_METRICS" "$RUN_DIR/result.json"
+  "$SHELL_METRICS" "$BEFORE_METRICS" "$AFTER_METRICS" "$RUN_DIR/result.json" \
+  "$RUN_DIR/sandbox-check.json"
 
 echo "[run-${RUN_IDX}] PASSED cleanly!"
 DRIVER_EOF
