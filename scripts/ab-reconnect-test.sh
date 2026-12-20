@@ -486,6 +486,8 @@ sys.exit(1)
         --gecko-log "$ARM_DIR/gecko.log" \
         --out "$ARM_DIR/sandbox-check.json" \
         --min-content-procs 2 \
+        --require-comm homescreen \
+        --require-comm contacts \
         --require-enforced
 else
     # Wait 8s on baseline arm to observe stale-handle failure

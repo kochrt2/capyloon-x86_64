@@ -127,19 +127,28 @@ def collect_process_tree(root_pid: int) -> list[dict]:
     for p in tree:
         args = p["cmdline"]
         last_arg = args[-1] if args else ""
+        comm_lower = p["comm"].lower()
         if p["pid"] == root_pid:
             role = "parent"
         elif p["pid"] in forkserver_pids:
             role = "forkserver"
-        elif last_arg in ("socket", "rdd", "utility", "gpu", "gmplugin"):
-            role = last_arg
+        elif last_arg == "socket" or comm_lower == "socket process":
+            role = "socket"
+        elif last_arg == "rdd" or comm_lower == "rdd process":
+            role = "rdd"
+        elif last_arg == "utility" or comm_lower == "utility process":
+            role = "utility"
+        elif last_arg == "gpu" or comm_lower == "gpu process":
+            role = "gpu"
+        elif last_arg == "gmplugin":
+            role = "gmplugin"
         elif (
             last_arg == "tab"
             or "-contentproc" in args
             or p["ppid"] in forkserver_pids
             or any(
                 tok in p["comm"]
-                for tok in ("Web Content", "Isolated Web", "Privileged Cont", "WebExtensions", "Preallocated")
+                for tok in ("Web Content", "Isolated Web", "Isolated Servic", "Privileged Cont", "WebExtensions", "Preallocated")
             )
         ):
             role = "content"
@@ -194,6 +203,12 @@ def main() -> int:
         help="Minimum number of active content processes required when --require-enforced",
     )
     parser.add_argument(
+        "--require-comm",
+        action="append",
+        default=[],
+        help="Require a sandboxed content process with this /proc/<pid>/comm (repeatable)",
+    )
+    parser.add_argument(
         "--require-enforced",
         action="store_true",
         help="Exit non-zero if content sandboxing (Seccomp: 2, NoNewPrivs: 1) is not active",
@@ -246,6 +261,17 @@ def main() -> int:
             failures.append(
                 f"content pid={cp['pid']} comm={cp['comm']!r} has NoNewPrivs={cp['no_new_privs']} (expected 1)"
             )
+    content_comms = {cp["comm"] for cp in content_procs}
+    for req_comm in args.require_comm:
+        matches = [cp for cp in content_procs if cp["comm"] == req_comm]
+        if not matches:
+            failures.append(
+                f"required content process comm={req_comm!r} not found (seen: {sorted(content_comms)})"
+            )
+        elif not all(cp["seccomp"] == 2 and cp["no_new_privs"] == 1 for cp in matches):
+            failures.append(
+                f"required content process comm={req_comm!r} is not Seccomp:2 + NoNewPrivs:1"
+            )
     if log_scan["violation_lines"]:
         failures.append(
             f"detected {len(log_scan['violation_lines'])} sandbox violation(s) in gecko.log"
@@ -267,7 +293,9 @@ def main() -> int:
             "total_processes": len(tree),
             "parent_count": len(parent_procs),
             "forkserver_count": len(forkserver_procs),
+            "socket_process_count": sum(1 for p in tree if p["role"] == "socket"),
             "content_count": len(content_procs),
+            "content_comms": sorted(content_comms),
             "parent_seccomp": parent_procs[0]["seccomp"] if parent_procs else None,
             "content_seccomp_modes": content_seccomp_modes,
             "content_no_new_privs": content_no_new_privs,

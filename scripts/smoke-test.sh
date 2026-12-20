@@ -460,6 +460,8 @@ python3 "$ROOT/scripts/verify-sandbox.py" \
     --gecko-log "$RUN_DIR/gecko.log" \
     --out "$RUN_DIR/sandbox-check.json" \
     --min-content-procs 2 \
+    --require-comm homescreen \
+    --require-comm smoketest \
     --require-enforced
 
 if grep -iE "ContentPermissionPrompt.*(Error|Exception|SyntaxError|ReferenceError|TypeError)" "$RUN_DIR/gecko.log" >/dev/null 2>&1; then
